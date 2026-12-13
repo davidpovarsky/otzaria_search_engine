@@ -49,6 +49,8 @@ fn run_diagnostic_test_at_index(index_path: &str) -> Result<()> {
             100,    // Reasonable expansion limit
             ResultsOrder::Relevance,
             None,
+            None,
+            None,
         ) {
             Ok(results) => {
                 let duration = start.elapsed();
@@ -79,7 +81,7 @@ fn run_diagnostic_test_at_index(index_path: &str) -> Result<()> {
 
     // Test count functionality to see if there's any data at all
     println!("Testing count functionality:");
-    match search_engine.count(vec![".*".to_string()], &[], 0, 1000) {
+    match search_engine.count(vec![".*".to_string()], &[], 0, 1000, None) {
         Ok(count) => println!("  Total documents matching '.*': {}", count),
         Err(e) => println!("  Count failed: {}", e),
     }

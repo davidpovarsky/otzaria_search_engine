@@ -1,210 +1,158 @@
 name: Precompiled Binaries
 
+# Publishes the signed libraries the build hook downloads, one release per
+# crate hash. Release publishing calls this before uploading to pub.dev;
+# regular pushes do not spend runners on every platform.
 on:
-  push:
-    branches:
-      - main
-      - use-regex
-      - refactor
-    paths:
-      - ".github/workflows/precompiled-binaries.yml"
-      - "cargokit/**"
-      - "rust/**"
+  workflow_call:
+    secrets:
+      PRIVATE_KEY:
+        required: true
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: precompiled-binaries-${{ github.ref }}
+  group: precompiled-binaries-${{ github.sha }}
   cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+    working-directory: tool/precompiled_binaries
 
 jobs:
   prepare-release:
     name: Prepare release
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      complete: ${{ steps.release.outputs.complete }}
     env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dart-lang/setup-dart@v1
 
-      - name: Install build tool dependencies
-        working-directory: cargokit/build_tool
-        run: dart pub get
+      - run: dart pub get
 
-      - name: Ensure precompiled-binaries release exists
-        working-directory: cargokit/build_tool
-        run: |
-          dart run bin/build_tool.dart prepare-release \
-            --repository "${{ github.repository }}" \
-            --manifest-dir ../../rust
+      - run: dart analyze --fatal-infos
 
-  publish-apple-and-android:
-    name: Publish Apple + Android
-    needs: prepare-release
-    runs-on: macos-15
-    env:
-      # Pin the iOS deployment target so cc-rs (C deps like zstd-sys) and rustc
-      # agree on it. Left unset, cc compiles C at the SDK default (e.g. iOS 18.x)
-      # while rustc links iOS at its default 10.0, where __chkstk_darwin is not
-      # in libSystem and the -nodefaultlibs link fails to resolve it. iOS 13 is
-      # Flutter's current floor and provides the symbol.
-      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dart-lang/setup-dart@v1
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Install build tool dependencies
-        working-directory: cargokit/build_tool
-        run: dart pub get
-
-      - name: Publish Apple and Android artifacts
-        working-directory: cargokit/build_tool
-        shell: bash
-        # Secrets are scoped to this step only so earlier steps (and any
-        # third-party actions) never see them in their environment.
-        env:
-          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Ensure the release of this crate hash exists
+        id: release
         run: |
           set -euo pipefail
-
-          if [[ -z "${PRIVATE_KEY:-}" ]]; then
-            echo "Missing PRIVATE_KEY secret"
-            exit 1
+          tag="precompiled_$(dart run bin/precompiled_binaries.dart hash)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if dart run bin/precompiled_binaries.dart verify; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "complete=false" >> "$GITHUB_OUTPUT"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$tag" --prerelease \
+              --notes "Precompiled binaries for crate hash ${tag#precompiled_}."
           fi
 
-          ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          if [[ -z "${ANDROID_SDK_ROOT}" ]]; then
-            echo "ANDROID_SDK_ROOT/ANDROID_HOME is not set"
-            exit 1
-          fi
-          if [[ ! -d "${ANDROID_SDK_ROOT}/ndk" ]]; then
-            echo "No Android NDK installations found under ${ANDROID_SDK_ROOT}/ndk"
-            exit 1
-          fi
-
-          ANDROID_NDK_VERSION="$(find "${ANDROID_SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -V | tail -n1)"
-          if [[ -z "${ANDROID_NDK_VERSION}" ]]; then
-            echo "Unable to determine Android NDK version"
-            exit 1
-          fi
-
-          dart run bin/build_tool.dart precompile-binaries \
-            --repository "${{ github.repository }}" \
-            --manifest-dir ../../rust \
-            --android-sdk-location "${ANDROID_SDK_ROOT}" \
-            --android-ndk-version "${ANDROID_NDK_VERSION}" \
-            --android-min-sdk-version 23 \
-            --target x86_64-apple-darwin \
-            --target aarch64-apple-darwin \
-            --target aarch64-apple-ios \
-            --target aarch64-apple-ios-sim \
-            --target x86_64-apple-ios \
-            --target armv7-linux-androideabi \
-            --target aarch64-linux-android \
-            --target i686-linux-android \
-            --target x86_64-linux-android
-
-  publish-linux:
-    name: Publish Linux (${{ matrix.target }})
+  publish:
+    name: Publish ${{ matrix.name }}
     needs: prepare-release
+    if: needs.prepare-release.outputs.complete != 'true'
     runs-on: ${{ matrix.runs_on }}
-    container:
-      image: debian:bookworm
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runs_on: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runs_on: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+          # Apple targets share a runner per OS: macOS runners are scarce across
+          # the org. Each target is still built and signed as its own asset.
+          - name: macOS arm64 + x64
+            runs_on: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - name: iOS device + simulators
+            runs_on: macos-15
+            targets: aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          # Other platforms: one target per runner keeps builds parallel, as in #54.
+          - name: Android arm64
+            runs_on: ubuntu-24.04
+            targets: aarch64-linux-android
+          - name: Android arm
+            runs_on: ubuntu-24.04
+            targets: armv7-linux-androideabi
+          - name: Android x64
+            runs_on: ubuntu-24.04
+            targets: x86_64-linux-android
+          # Debian bookworm, so the library runs on its glibc and newer.
+          - name: Linux x64
+            runs_on: ubuntu-24.04
+            container: debian:bookworm
+            targets: x86_64-unknown-linux-gnu
+          - name: Linux arm64
+            runs_on: ubuntu-24.04-arm
+            container: debian:bookworm
+            targets: aarch64-unknown-linux-gnu
+          - name: Windows x64
+            runs_on: windows-2022
+            targets: x86_64-pc-windows-msvc
+          - name: Windows arm64
+            runs_on: windows-11-arm
+            targets: aarch64-pc-windows-msvc
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.prepare-release.outputs.tag }}
     steps:
       - name: Install container build dependencies
-        shell: bash
+        if: matrix.container
+        working-directory: /
         run: |
           set -euo pipefail
           apt-get update
           apt-get install -y --no-install-recommends \
-            binutils build-essential ca-certificates cmake curl git libclang-dev \
-            pkg-config unzip xz-utils
+            binutils build-essential ca-certificates curl git pkg-config unzip             xz-utils gh
           git config --global --add safe.directory '*'
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dart-lang/setup-dart@v1
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install build tool dependencies
-        working-directory: cargokit/build_tool
-        run: dart pub get
+      - name: Configure clang-cl for Windows ARM
+        if: matrix.name == 'Windows arm64'
+        run: echo "CC=clang-cl" >> "$GITHUB_ENV"
 
-      - name: Publish Linux artifacts
-        working-directory: cargokit/build_tool
+      - run: dart pub get
+
+      - name: Build and sign
         env:
           PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGETS: ${{ matrix.targets }}
         run: |
-          dart run bin/build_tool.dart precompile-binaries \
-            --repository "${{ github.repository }}" \
-            --manifest-dir ../../rust \
-            --target "${{ matrix.target }}"
+          set -euo pipefail
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          fi
+          args=()
+          for target in $TARGETS; do args+=(--target "$target"); done
+          dart run bin/precompiled_binaries.dart build --out out "${args[@]}"
 
-  publish-windows:
-    name: Publish Windows
-    needs: prepare-release
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dart-lang/setup-dart@v1
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install build tool dependencies
-        working-directory: cargokit/build_tool
-        run: dart pub get
-
-      - name: Publish Windows artifacts
-        working-directory: cargokit/build_tool
-        shell: pwsh
-        env:
-          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: >
-          dart run bin/build_tool.dart precompile-binaries
-          --repository "${{ github.repository }}"
-          --manifest-dir "../../rust"
-          --target x86_64-pc-windows-msvc
+      # --clobber: a rerun replaces what an interrupted run left behind.
+      - name: Upload
+        run: gh release upload "$TAG" out/* --clobber --repo "$GITHUB_REPOSITORY"
 
   verify:
     name: Verify published binaries
+    needs: [prepare-release, publish]
+    if: always() && needs.prepare-release.result == 'success'
     runs-on: ubuntu-24.04
-    needs:
-      - publish-apple-and-android
-      - publish-linux
-      - publish-windows
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dart-lang/setup-dart@v1
 
-      - name: Install build tool dependencies
-        working-directory: cargokit/build_tool
-        run: dart pub get
+      - run: dart pub get
 
-      - name: Verify all signed artifacts are downloadable
-        working-directory: cargokit/build_tool
-        run: dart run bin/build_tool.dart verify-binaries --manifest-dir ../../rust
+      - run: dart run bin/precompiled_binaries.dart verify

@@ -37,9 +37,13 @@
 //! to, for cross-checking parity. The patterns intentionally diverge from the
 //! Dart where it was wrong or wasteful for this nikud-free index (see above).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::gap_phrase::Proximity;
 
 // ── Search-option UI keys (must match the Dart layer exactly) ──────────────
 
@@ -77,29 +81,72 @@ pub const OPT_TRANSLATION: &str = "תרגום ארמי";
 /// `SearchEngine::acronym_alternatives`). מוגדר כאן לריכוז מפתחות ה-UI.
 pub const OPT_ACRONYM: &str = "ראשי תיבות";
 
-// ── Morphological affix patterns ──────────────────────────────────────────
+// ── Morphological affix alternatives ───────────────────────────────────────
 //
-// Nikud-free (see index contract above). Non-capturing groups. No anchors.
-//
-// There are intentionally TWO prefix groups:
-//   * `GRAM_PREFIX_GROUP` — the richer set used by the standalone grammatical
-//     prefix option (קידומות דקדוקיות). Its first alternation additionally
-//     carries דא, א, כש so that Aramaic דא־ / bare א־ / כש־ prefixed forms can
-//     match. Keep these distinct from PREFIX_GROUP.
-//   * `PREFIX_GROUP` — the leaner set used by the full prefix+suffix morphology
-//     builder, where the suffix half already widens recall, so the extra
-//     first-position alternatives are not needed.
-//
-// `FULL_SUFFIX_PATTERN` extends `SUFFIX_PATTERN` with three rare endings
-// (יות, יא, תא) used only when the full prefix+suffix morphology is active.
+// Nikud-free (see index contract above). Rendered as optional non-capturing
+// groups by [`optional_alts_group`] — mark-free for the plain dictionary,
+// with free-mark runs interleaved for the vocalized one. No anchors.
 
-const GRAM_PREFIX_GROUP: &str = r"(?:ו|מ|דא|א|כש|כ|ב|ש|ל|ה|ד)?(?:כ|ב|ש|ל|ה|ד)?(?:ה)?";
-
-const PREFIX_GROUP: &str = r"(?:ו|מ|כ|ב|ש|ל|ה|ד)?(?:כ|ב|ש|ל|ה|ד)?(?:ה)?";
-
-const SUFFIX_PATTERN: &str = r"(?:ותי|ותיך|ותיו|ותיה|ותינו|ותיכם|ותיכן|ותיהם|ותיהן|יי|יך|יו|יה|ינו|יכם|יכן|יהם|יהן|י|ך|ו|ה|נו|כם|כן|ם|ן|ים|ות)?";
-
-const FULL_SUFFIX_PATTERN: &str = r"(?:ותי|ותיך|ותיו|ותיה|ותינו|ותיכם|ותיכן|ותיהם|ותיהן|יות|יי|יך|יו|יה|יא|תא|ינו|יכם|יכן|יהם|יהן|י|ך|ו|ה|נו|כם|כן|ם|ן|ים|ות)?";
+/// First slot of the grammatical prefix group (קידומות דקדוקיות); דא and כש
+/// let Aramaic דא־ / כש־ prefixed forms match. No bare א: it is a root letter
+/// far more often than a prefix (אשבת, אמר→אאמר).
+const GRAM_PREFIX_ALTS_A: &[&str] = &["ו", "מ", "דא", "כש", "כ", "ב", "ש", "ל", "ה", "ד"];
+/// A grammatical prefix never leaves fewer root letters than this, or a
+/// short word would match inside unrelated words (ית→בית) — the
+/// `MIN_STEM_LETTERS` of the dictionary path. Abbreviations (ר', רמב"ם)
+/// are exempt: their letters stand for whole words.
+const MIN_GRAM_PREFIX_ROOT_LETTERS: usize = 3;
+/// The same floor for grammatical suffixes: a short root takes none (מה↛מות, ה↛ת).
+const MIN_GRAM_SUFFIX_ROOT_LETTERS: usize = 3;
+/// Second slot, after the first prefix (ו+ב, ש+ל, ו+כש…).
+const GRAM_PREFIX_ALTS_B: &[&str] = &["כש", "כ", "ב", "ש", "ל", "ה", "ד"];
+/// The definite article, last before the root.
+const HE_ALTS: &[&str] = &["ה"];
+/// First slot of the Aramaic prefix group (קידומות ארמיות): ד/דא/א, and
+/// כד/אד/מד through the second slot.
+const ARAMAIC_PREFIX_ALTS_A: &[&str] = &["ו", "מ", "דא", "א", "כש", "כ", "ב", "ש", "ל", "ה", "ד"];
+/// Grammatical suffixes (סיומות דקדוקיות): possessive, plural and the rare
+/// יות/יא/תא endings.
+const GRAM_SUFFIX_ALTS: &[&str] = &[
+    "ותי",
+    "ותיך",
+    "ותיו",
+    "ותיה",
+    "ותינו",
+    "ותיכם",
+    "ותיכן",
+    "ותיהם",
+    "ותיהן",
+    "יות",
+    "יי",
+    "יך",
+    "יו",
+    "יה",
+    "יא",
+    "תא",
+    "ינו",
+    "יכם",
+    "יכן",
+    "יהם",
+    "יהן",
+    "י",
+    "ך",
+    "ו",
+    "ה",
+    "נו",
+    "כם",
+    "כן",
+    "ם",
+    "ן",
+    "ים",
+    "ות",
+];
+/// Past-tense person endings (אמרתי, אמרת, אמרתם, אמרתן); נו/ו are already
+/// grammatical suffixes. Only for a verb-sized root — see [`takes_verb_suffixes`].
+const VERB_SUFFIX_ALTS: &[&str] = &["תי", "ת", "תם", "תן"];
+/// A root ending in ה drops it before a suffix: ת (construct — תורתו) or ות
+/// (plural — תורות, תורותיו).
+const HE_STEM_ALTS: &[&str] = &["ות", "ת"];
 
 // Letters tried for single-insertion typo variants (ordered by frequency).
 const INSERTION_LETTERS: &[&str] = &[
@@ -109,13 +156,10 @@ const INSERTION_LETTERS: &[&str] = &[
 // ── Budget constants ───────────────────────────────────────────────────────
 
 /// Char budget for a *joined* per-word pattern on the phrase path, where
-/// `RegexPhraseQuery` compiles each word's whole pattern as one DFA. It is a
-/// crude proxy for the vendored tantivy-fst 8 192-state cap (chars ≠ states —
-/// heavily overlapping wildcard branches can fail far below this), kept as a
-/// cheap guard for the path that has no per-branch alternative yet. Scaled ×6
-/// with the state-cap raise from 1 000 (see vendor/tantivy-fst/README.md),
-/// leaving headroom for shape variance; calibrate via `benchmark_cli`.
-const MAX_PATTERN_CHARS: usize = 6_000;
+/// `RegexPhraseQuery` compiles each word's whole pattern as one DFA. A pattern
+/// the DFA limits refuse falls back to the term-list engine, so this only bounds
+/// build cost: 12K keeps ~8 typo × spelling × affix branches (~60ms to build, cached).
+const MAX_PATTERN_CHARS: usize = 12_000;
 
 /// Phrase-path variation cap when typo tolerance is active (substitution +
 /// deletion + insertion can produce many candidates; we keep the most useful
@@ -124,9 +168,14 @@ const MAX_PATTERN_CHARS: usize = 6_000;
 /// states — inside the vendored 8 192-state cap with margin.
 const MAX_TYPO_VARIATIONS: usize = 64;
 
-/// Phrase-path variation cap without typo tolerance (spelling/morphological
-/// combos are naturally smaller, so a tighter budget still covers them fully).
-const MAX_NORMAL_VARIATIONS: usize = 48;
+/// Phrase-path variation cap without typo tolerance. Raised 48→96 together
+/// with the spelling-branch caps: the degrade phrase engine compiles each
+/// branch as its own small DFA, so the joined-DFA state cap no longer bounds
+/// how many branches a phrase word may carry — the exact phrase path
+/// pre-compiles its joined pattern and falls back to the degrade engine when
+/// the branch set is too rich for one DFA. The char budget below still trims
+/// the joined form the exact path and the highlight automatons consume.
+const MAX_NORMAL_VARIATIONS: usize = 96;
 
 /// Per-word branch budgets, chosen by query shape.
 ///
@@ -161,17 +210,34 @@ const SINGLE_WORD_BUDGET: VariationBudget = VariationBudget {
 /// Cap on כתיב מלא/חסר branches folded into one pattern. The generator is
 /// 2^n in the count of optional ו/י letters; this keeps it polynomial.
 /// Shared with the display-highlight builder so search and highlighting fan
-/// out identically.
-pub(crate) const MAX_SPELLING_BRANCHES: usize = 16;
+/// out identically. Raised 16→32 once the phrase path gained its degrade
+/// engine: overflow anywhere downstream now truncates by priority instead of
+/// erroring, so the cap costs only linear scan time (one FST scan per branch
+/// per segment, cached across a search's repeated engine calls).
+pub(crate) const MAX_SPELLING_BRANCHES: usize = 32;
 
-/// `max_expansions` ceiling for the phrase path (`RegexPhraseQuery`).
+/// Cap on כתיב מלא/חסר variants that fan through the *grammatical*
+/// morphological builders (prefix group / suffix alternation around every
+/// variant — denser patterns per branch than the plain window builders).
+/// Historically 4–10 depending on the combo, sized against the joined-DFA
+/// state cap; unified at 16 now that the search side compiles per branch and
+/// the exact phrase path pre-checks its joined DFA before use. The
+/// display-highlight builder fans out at [`MAX_SPELLING_BRANCHES`] (a
+/// superset), so every variant the search matches still highlights.
+const MAX_GRAMMATICAL_SPELLING_BRANCHES: usize = 16;
+
+/// `max_expansions` ceiling for the phrase path.
 ///
-/// tantivy enforces it cumulatively across all word positions *before*
-/// loading postings, and its doc_freq bucketing contains the post-expansion
-/// cost — so the ceiling guards the memory of materialized expansions, not
-/// scan time. Half of tantivy's own default (16 384) as a conservative first
-/// step; overflowing it surfaces tantivy's `InvalidArgument` to the caller
-/// (unlike the single-word path, which degrades instead of erroring).
+/// tantivy's `RegexPhraseQuery` enforces it cumulatively across all word
+/// positions per segment and *errors* on overflow — so the engine's phrase
+/// builder (`phrase_query_with_degrade`) pre-counts each position's matches
+/// and uses this value only as the switch between execution engines: at or
+/// under it the historical `RegexPhraseQuery` runs (identical scoring and
+/// behavior, provably unable to trip tantivy's ceiling); over it the
+/// term-list degrade path runs instead, which has per-*position* budgets and
+/// truncates (highest-priority branches first) rather than erroring. Since
+/// overflow no longer fails the query, the value is purely a "stay on the
+/// well-trodden tantivy path while it is cheap" threshold.
 const PHRASE_MAX_EXPANSIONS: u32 = 8_192;
 
 /// Term-count ceiling for a single vocalized word with no expansion options.
@@ -493,17 +559,6 @@ impl WordFlags {
             || self.aramaic_prefix
             || self.aramaic_suffix
     }
-
-    /// האם סומנה אפשרות הרחבה שאינה ארמית — קובע אם הענף הארמי צריך
-    /// להתלוות לענף הרגיל (שממשיך לשאת את שאר האפשרויות) או לעמוד לבדו.
-    fn expands_besides_aramaic(&self) -> bool {
-        self.prefix
-            || self.suffix
-            || self.gram_prefix
-            || self.gram_suffix
-            || self.spelling
-            || self.partial
-    }
 }
 
 // ── Tokenisation ───────────────────────────────────────────────────────────
@@ -519,6 +574,7 @@ impl WordFlags {
 /// * כיווץ רצפי רווחים לרווח יחיד; trim.
 pub fn sanitize_query(query: &str) -> String {
     const STRIP: &[char] = &['*', '[', ']', '^', '$', '\\', '+', '.', '~', '`'];
+    let query = keep_second_of_paired_readings(query);
     let mut buf = String::with_capacity(query.len());
     for ch in query.chars() {
         match ch {
@@ -532,6 +588,33 @@ pub fn sanitize_query(query: &str) -> String {
         }
     }
     collapse_whitespace(&buf)
+}
+
+/// זוג `(X) [Y]` שהודבק לשאילתה נשאר Y בלבד: באינדקס שתי הקריאות חולקות
+/// עמדה אחת, ושתי מילים בשאילתה היו דורשות שתי עמדות.
+fn keep_second_of_paired_readings(query: &str) -> std::borrow::Cow<'_, str> {
+    use crate::hebrew_tokenizer::{next_token_boundaries, paired_reading_after};
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut pos = 0;
+    while let Some((start, end)) = next_token_boundaries(query, pos) {
+        pos = end;
+        if let Some(pair) = paired_reading_after(query, start, end) {
+            out.push_str(&query[copied..start - 1]);
+            // Parentheses break tokens even when attached to the preceding
+            // word. Preserve that boundary when replacing the entire pair.
+            out.push(' ');
+            out.push_str(&query[pair.second_start..pair.second_end]);
+            out.push(' ');
+            copied = pair.after_pair;
+            pos = copied;
+        }
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(query);
+    }
+    out.push_str(&query[copied..]);
+    std::borrow::Cow::Owned(out)
 }
 
 pub(crate) fn collapse_whitespace(s: &str) -> String {
@@ -588,6 +671,37 @@ pub fn split_query_words(query: &str) -> Vec<String> {
         pos = end;
     }
     words
+}
+
+/// The same query words as `split_query_words`, together with their precise
+/// source ranges in UTF-16 code units for Flutter text selections. Walk the
+/// full input so paired readings spanning whitespace select only the qere;
+/// normalizing each whitespace chunk independently would shift option keys.
+pub(crate) fn query_word_spans(query: &str) -> Vec<(String, u32, u32)> {
+    use crate::hebrew_tokenizer::{next_token_boundaries, paired_reading_after};
+
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    let mut source_byte = 0;
+    let mut source_utf16 = 0u32;
+    while let Some((mut start, mut end)) = next_token_boundaries(query, pos) {
+        pos = end;
+        if let Some(pair) = paired_reading_after(query, start, end) {
+            start = pair.second_start;
+            end = pair.second_end;
+            pos = pair.after_pair;
+        }
+        source_utf16 += query[source_byte..start].encode_utf16().count() as u32;
+        let start_utf16 = source_utf16;
+        source_utf16 += query[start..end].encode_utf16().count() as u32;
+        source_byte = end;
+        // Quote folding, transparent punctuation and doubled geresh must use
+        // exactly the same normalization as the complete query.
+        for word in split_query_words(&query[start..end]) {
+            spans.push((word, start_utf16, source_utf16));
+        }
+    }
+    spans
 }
 
 /// Normalises text to the index term dictionary's shape: folds presentation
@@ -672,6 +786,94 @@ pub(crate) fn is_nikud_mark(c: char) -> bool {
 #[inline]
 pub(crate) fn is_taam_mark(c: char) -> bool {
     is_attached_mark(c) && !is_nikud_mark(c)
+}
+
+/// Unicode canonical combining class of a word mark ([`is_word_mark`]); 0 for every
+/// other char, CGJ (U+034F) included. Arm order matters: the first match wins.
+pub(crate) fn mark_combining_class(c: char) -> u8 {
+    match c {
+        '\u{05B0}' => 10,
+        '\u{05B1}' => 11,
+        '\u{05B2}' => 12,
+        '\u{05B3}' => 13,
+        '\u{05B4}' => 14,
+        '\u{05B5}' => 15,
+        '\u{05B6}' => 16,
+        '\u{05B7}' => 17,
+        '\u{05B8}' | '\u{05C7}' => 18,
+        '\u{05B9}' | '\u{05BA}' => 19,
+        '\u{05BB}' => 20,
+        '\u{05BC}' => 21,
+        '\u{05BD}' => 22,
+        '\u{05BF}' => 23,
+        '\u{05C1}' => 24,
+        '\u{05C2}' => 25,
+        '\u{0591}'
+        | '\u{0596}'
+        | '\u{059B}'
+        | '\u{05A2}'..='\u{05A7}'
+        | '\u{05AA}'
+        | '\u{05C5}' => 220,
+        '\u{059A}' | '\u{05AD}' => 222,
+        '\u{05AE}' => 228,
+        '\u{0592}'..='\u{05AF}' | '\u{05C4}' => 230,
+        '\u{0334}'..='\u{0338}' => 1,
+        '\u{0321}' | '\u{0322}' | '\u{0327}' | '\u{0328}' => 202,
+        '\u{031B}' => 216,
+        '\u{0316}'..='\u{0319}'
+        | '\u{031C}'..='\u{0320}'
+        | '\u{0323}'..='\u{0326}'
+        | '\u{0329}'..='\u{0333}'
+        | '\u{0339}'..='\u{033C}'
+        | '\u{0347}'..='\u{0349}'
+        | '\u{034D}'
+        | '\u{034E}'
+        | '\u{0353}'..='\u{0356}'
+        | '\u{0359}'
+        | '\u{035A}' => 220,
+        '\u{0315}' | '\u{031A}' | '\u{0358}' => 232,
+        '\u{035C}' | '\u{035F}' | '\u{0362}' => 233,
+        '\u{035D}' | '\u{035E}' | '\u{0360}' | '\u{0361}' => 234,
+        '\u{0345}' => 240,
+        '\u{0300}'..='\u{034E}' | '\u{0350}'..='\u{036F}' => 230,
+        _ => 0,
+    }
+}
+
+/// Combining grapheme joiner: invisible, and dropped from vocalized terms and queries.
+pub(crate) const CGJ: char = '\u{034F}';
+
+/// `s` with every run of marks stably sorted by [`mark_combining_class`], as NFC orders
+/// them, so canonically-equivalent spellings (דגש+קמץ / קמץ+דגש) are one term. [`CGJ`] is
+/// dropped first, so the marks on its two sides (`ירושלַ͏ִם`) sort as one run.
+pub(crate) fn canonical_mark_order(s: &str) -> Cow<'_, str> {
+    let mut prev = 0;
+    let in_order = s.chars().all(|c| {
+        let class = mark_combining_class(c);
+        let ok = c != CGJ && (class == 0 || prev <= class);
+        prev = class;
+        ok
+    });
+    if in_order {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut run: Vec<(u8, char)> = Vec::new();
+    let flush = |run: &mut Vec<(u8, char)>, out: &mut String| {
+        run.sort_by_key(|&(class, _)| class);
+        out.extend(run.drain(..).map(|(_, mark)| mark));
+    };
+    for c in s.chars().filter(|&c| c != CGJ) {
+        match mark_combining_class(c) {
+            0 => {
+                flush(&mut run, &mut out);
+                out.push(c);
+            }
+            class => run.push((class, c)),
+        }
+    }
+    flush(&mut run, &mut out);
+    Cow::Owned(out)
 }
 
 /// האם השורה נושאת סימן צמוד כלשהו — בדיקת-הכניסה הזולה של צינור האינדוקס
@@ -855,26 +1057,436 @@ pub(crate) const BREAKING_TAG_NAMES: &[&str] = &[
     "ul",
 ];
 
-/// האם תוכן תג (`body` — התווים שבין `<` ל-`>`) הוא תג שבירה: `/` פותח
-/// אופציונלי, שם באדישות לרישיות, ואחריו רק תו שאינו אות/ספרה (או כלום).
-fn is_breaking_tag(body: &[char]) -> bool {
-    let mut idx = 0;
-    if idx < body.len() && body[idx] == '/' {
-        idx += 1;
+/// sup/sub: their content is read as its own word, so their tags separate words
+/// ([`tag_breaks_word`]) — otherwise `תורה<sup>30</sup>` would index as `תורה30`.
+pub(crate) const SCRIPT_TAG_NAMES: &[&str] = &["sub", "sup"];
+
+/// The tag's name and whether it closes, for a body (the text between `<` and `>`) of
+/// an optional `/` and an ASCII alphanumeric name of at most 10 characters.
+fn tag_name(body: &str) -> Option<(bool, &str)> {
+    let (closing, name) = match body.strip_prefix('/') {
+        Some(name) => (true, name),
+        None => (false, body),
+    };
+    let len = name.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    (1..=10).contains(&len).then(|| (closing, &name[..len]))
+}
+
+fn is_listed(names: &[&str], name: &str) -> bool {
+    names.iter().any(|listed| listed.eq_ignore_ascii_case(name))
+}
+
+fn is_hebrew_letter(c: char) -> bool {
+    matches!(c, '\u{05D0}'..='\u{05EA}')
+}
+
+/// A Hebrew letter, or a presentation form that folds to one letter and its marks.
+fn is_script_letter(c: char) -> bool {
+    match fold_presentation_form(c) {
+        Some(folded) => {
+            let mut folded = folded.chars();
+            folded.next().is_some_and(is_hebrew_letter) && folded.all(is_attached_mark)
+        }
+        None => is_hebrew_letter(c),
     }
-    let start = idx;
-    while idx < body.len() && body[idx].is_ascii_alphanumeric() {
-        idx += 1;
+}
+
+/// Whether the tag `source[lt..=gt]` separates words: block tags and sup/sub do, except
+/// a sup/sub around one letter inside a word (a hanging letter, `מְ<sup>נַ</sup>שֶּׁה`).
+pub(crate) fn tag_breaks_word(source: &str, lt: usize, gt: usize) -> bool {
+    let Some((closing, name)) = tag_name(&source[lt + 1..gt]) else {
+        return false;
+    };
+    if is_listed(BREAKING_TAG_NAMES, name) {
+        return true;
     }
-    // השם הארוך ביותר בן 10 תווים (figcaption) — חריגה היא לא-תג מהר.
-    if idx == start || idx - start > 10 {
+    if !is_listed(SCRIPT_TAG_NAMES, name) {
         return false;
     }
-    let name: String = body[start..idx]
+    let open = if closing {
+        script_open_before(source, lt)
+    } else {
+        Some((lt, gt))
+    };
+    !open.is_some_and(|(lt, gt)| is_word_internal_script(source, lt, gt))
+}
+
+/// The tag that ends right before the lone letter (and its marks) preceding `lt`.
+fn script_open_before(source: &str, lt: usize) -> Option<(usize, usize)> {
+    let mut before = trim_script_context_end(&source[..lt]).chars();
+    before.next_back().filter(|&c| is_script_letter(c))?;
+    let gt = trim_script_formatting_end(before.as_str())
+        .len()
+        .checked_sub(1)?;
+    if source.as_bytes()[gt] != b'>' {
+        return None;
+    }
+    let lt = source[..gt].rfind('<')?;
+    (!source[lt + 1..gt].contains('>')).then_some((lt, gt))
+}
+
+fn is_inline_tag(body: &str) -> bool {
+    !tag_name(body).is_some_and(|(_, name)| {
+        is_listed(BREAKING_TAG_NAMES, name) || is_listed(SCRIPT_TAG_NAMES, name)
+    })
+}
+
+/// Zero-width characters which neither text field keeps in a term. They must not
+/// change the classification of a neighbouring tag before the tokenizer drops them.
+fn is_script_invisible(c: char) -> bool {
+    is_invisible_char(c) || c == CGJ || c == '\u{FB1E}'
+}
+
+/// Walk the original source without allocating or changing its UTF-16 offsets.
+/// Formatting and invisible characters can alternate, so trim them together.
+fn trim_script_formatting_start(mut source: &str) -> &str {
+    loop {
+        source = source.trim_start_matches(is_script_invisible);
+        let Some(body) = source.strip_prefix('<') else {
+            break;
+        };
+        let Some(gt) = body.find('>') else { break };
+        if !is_inline_tag(&body[..gt]) {
+            break;
+        }
+        source = &body[gt + 1..];
+    }
+    source
+}
+
+fn trim_script_formatting_end(mut source: &str) -> &str {
+    loop {
+        source = source.trim_end_matches(is_script_invisible);
+        let Some(body) = source.strip_suffix('>') else {
+            break;
+        };
+        let Some(lt) = body.rfind('<') else { break };
+        if body[lt + 1..].contains('>') || !is_inline_tag(&body[lt + 1..]) {
+            break;
+        }
+        source = &body[..lt];
+    }
+    source
+}
+
+fn trim_script_context_end(mut source: &str) -> &str {
+    loop {
+        let trimmed = trim_script_formatting_end(source).trim_end_matches(is_word_mark);
+        if trimmed.len() == source.len() {
+            return source;
+        }
+        source = trimmed;
+    }
+}
+
+fn trim_script_context_start(mut source: &str) -> &str {
+    loop {
+        let trimmed = trim_script_formatting_start(source).trim_start_matches(is_word_mark);
+        if trimmed.len() == source.len() {
+            return source;
+        }
+        source = trimmed;
+    }
+}
+
+/// The word `footnote-marker` in a tag's attributes, as inline_notes.rs finds the marker.
+fn marks_footnote(attributes: &str) -> bool {
+    let lower = attributes.to_ascii_lowercase();
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    lower.match_indices("footnote-marker").any(|(i, found)| {
+        !word(lower.as_bytes()[..i].last()) && !word(lower.as_bytes().get(i + found.len()))
+    })
+}
+
+/// Whether the open tag `source[lt..=gt]` wraps one letter (with marks) between letters.
+pub(crate) fn is_word_internal_script(source: &str, lt: usize, gt: usize) -> bool {
+    let Some((false, name)) = tag_name(&source[lt + 1..gt]) else {
+        return false;
+    };
+    if marks_footnote(&source[lt + 1..gt]) {
+        return false;
+    }
+    if !trim_script_context_end(&source[..lt])
+        .chars()
+        .next_back()
+        .is_some_and(is_script_letter)
+    {
+        return false;
+    }
+    let mut content = trim_script_formatting_start(&source[gt + 1..]).chars();
+    if !content.next().is_some_and(is_script_letter) {
+        return false;
+    }
+    let rest = trim_script_context_start(content.as_str());
+    let Some(close) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let Some(close_gt) = close.find('>') else {
+        return false;
+    };
+    matches!(tag_name(&close[..close_gt]), Some((true, closing)) if closing.eq_ignore_ascii_case(name))
+        && trim_script_context_start(&close[close_gt + 1..])
+            .chars()
+            .next()
+            .is_some_and(is_script_letter)
+}
+
+/// [`tag_breaks_word`] over a char vector, written apart so the reference scan checks it.
+#[cfg(test)]
+fn tag_breaks_word_chars(chars: &[char], lt: usize, gt: usize) -> bool {
+    let name_of = |lt: usize, gt: usize| -> Option<(bool, String)> {
+        let body = &chars[lt + 1..gt];
+        let closing = body.first() == Some(&'/');
+        let name: String = body[usize::from(closing)..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        (1..=10).contains(&name.len()).then_some((closing, name))
+    };
+    let Some((closing, name)) = name_of(lt, gt) else {
+        return false;
+    };
+    if BREAKING_TAG_NAMES.contains(&name.as_str()) {
+        return true;
+    }
+    if !SCRIPT_TAG_NAMES.contains(&name.as_str()) {
+        return false;
+    }
+    let letter = |i: usize| {
+        chars.get(i).is_some_and(|&c| {
+            let folded: Vec<char> =
+                fold_presentation_form(c).map_or(vec![c], |f| f.chars().collect());
+            folded.first().is_some_and(|&f| is_hebrew_letter(f))
+                && folded[1..].iter().all(|&m| is_attached_mark(m))
+        })
+    };
+    let mark = |i: usize| chars.get(i).is_some_and(|&c| is_word_mark(c));
+    let invisible = |i: usize| {
+        chars
+            .get(i)
+            .is_some_and(|&c| is_invisible_char(c) || matches!(c, '\u{034F}' | '\u{FB1E}'))
+    };
+    let inline = |lt, gt| {
+        !name_of(lt, gt).is_some_and(|(_, name)| {
+            BREAKING_TAG_NAMES.contains(&name.as_str()) || SCRIPT_TAG_NAMES.contains(&name.as_str())
+        })
+    };
+    let skip_start = |mut i: usize| {
+        loop {
+            while invisible(i) {
+                i += 1;
+            }
+            if chars.get(i) != Some(&'<') {
+                break;
+            }
+            let Some(gt) = chars[i..].iter().position(|&c| c == '>').map(|p| i + p) else {
+                break;
+            };
+            if !inline(i, gt) {
+                break;
+            }
+            i = gt + 1;
+        }
+        i
+    };
+    let skip_end = |mut i: usize| {
+        loop {
+            while i > 0 && invisible(i - 1) {
+                i -= 1;
+            }
+            if i == 0 || chars[i - 1] != '>' {
+                break;
+            }
+            let Some(lt) = chars[..i - 1].iter().rposition(|&c| c == '<') else {
+                break;
+            };
+            if chars[lt + 1..i - 1].contains(&'>') || !inline(lt, i - 1) {
+                break;
+            }
+            i = lt;
+        }
+        i
+    };
+    let (open_lt, open_gt) = if closing {
+        let mut i = lt;
+        loop {
+            let old = i;
+            i = skip_end(i);
+            while i > 0 && mark(i - 1) {
+                i -= 1;
+            }
+            if i == old {
+                break;
+            }
+        }
+        if i == 0 || !letter(i - 1) {
+            return true;
+        }
+        let i = skip_end(i - 1);
+        if i == 0 || chars[i - 1] != '>' {
+            return true;
+        }
+        let open_gt = i - 1;
+        let Some(open_lt) = chars[..open_gt].iter().rposition(|&c| c == '<') else {
+            return true;
+        };
+        if chars[open_lt + 1..open_gt].contains(&'>') {
+            return true;
+        }
+        (open_lt, open_gt)
+    } else {
+        (lt, gt)
+    };
+    let attributes: Vec<char> = chars[open_lt + 1..open_gt]
         .iter()
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    BREAKING_TAG_NAMES.contains(&name.as_str())
+    let marker: Vec<char> = "footnote-marker".chars().collect();
+    let word = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+    let footnote = (0..attributes.len()).any(|i| {
+        attributes[i..].starts_with(&marker)
+            && (i == 0 || !word(attributes.get(i - 1)))
+            && !word(attributes.get(i + marker.len()))
+    });
+    let mut before = open_lt;
+    loop {
+        let old = before;
+        before = skip_end(before);
+        while before > 0 && mark(before - 1) {
+            before -= 1;
+        }
+        if before == old {
+            break;
+        }
+    }
+    let content = skip_start(open_gt + 1);
+    if footnote
+        || name_of(open_lt, open_gt) != Some((false, name.clone()))
+        || before == 0
+        || !letter(before - 1)
+        || !letter(content)
+    {
+        return true;
+    }
+    let mut i = content + 1;
+    loop {
+        let old = i;
+        i = skip_start(i);
+        while mark(i) {
+            i += 1;
+        }
+        if i == old {
+            break;
+        }
+    }
+    if chars.get(i) != Some(&'<') {
+        return true;
+    }
+    let Some(close_gt) = chars[i..].iter().position(|&c| c == '>').map(|p| i + p) else {
+        return true;
+    };
+    let mut after = close_gt + 1;
+    loop {
+        let old = after;
+        after = skip_start(after);
+        while mark(after) {
+            after += 1;
+        }
+        if after == old {
+            break;
+        }
+    }
+    name_of(i, close_gt) != Some((true, name)) || !letter(after)
+}
+
+/// The whitespace entities [`strip_html_for_indexing`] turns into a space.
+const SPACE_ENTITIES: [&[u8]; 4] = [b"&nbsp;", b"&thinsp;", b"&ensp;", b"&emsp;"];
+
+fn space_entity_len(at: &[u8]) -> Option<usize> {
+    SPACE_ENTITIES
+        .iter()
+        .find(|entity| at.starts_with(entity))
+        .map(|entity| entity.len())
+}
+
+/// Feeds `f` [`strip_html_for_indexing`]'s output piece by piece, without building it.
+fn for_each_html_stripped_piece(text: &str, mut f: impl FnMut(&str)) {
+    for_each_html_stripped_piece_at(text, |_, piece| f(piece));
+}
+
+/// The same stream, with the original byte range each piece came from. Display-only
+/// annotations use these ranges; tokenization still consumes the unchanged pieces.
+pub(crate) fn for_each_html_stripped_piece_at(
+    text: &str,
+    mut f: impl FnMut(std::ops::Range<usize>, &str),
+) {
+    if !text.contains(['<', '&']) {
+        f(0..text.len(), text);
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut copied = 0;
+    let mut i = 0;
+    // A failed suffix search stays failed at every later position. Remember it
+    // so unterminated markup does not rescan a potentially 16 MiB source row
+    // for every '<' or '&'. Keep emitting each piece with its original range.
+    let mut tag_end_possible = true;
+    let mut entity_end_possible = true;
+    while i < bytes.len() {
+        let (replacement, next) = match bytes[i] {
+            b'<' => match tag_end_possible.then(|| text[i + 1..].find('>')).flatten() {
+                Some(close) => {
+                    let breaking = tag_breaks_word(text, i, i + 1 + close);
+                    (if breaking { " " } else { "" }, i + close + 2)
+                }
+                None => {
+                    tag_end_possible = false;
+                    ("<", i + 1)
+                }
+            },
+            b'&' => match space_entity_len(&bytes[i..]) {
+                Some(len) => (" ", i + len),
+                None => {
+                    // A space entity inside the span is one character, and its `;` is gone.
+                    let mut j = i + 1;
+                    let mut semi = None;
+                    while entity_end_possible && j < bytes.len() {
+                        match bytes[j] {
+                            b';' => {
+                                semi = Some(j);
+                                break;
+                            }
+                            b'&' => j += space_entity_len(&bytes[j..]).unwrap_or(1),
+                            _ => j += 1,
+                        }
+                    }
+                    if semi.is_none() {
+                        entity_end_possible = false;
+                    }
+                    match semi {
+                        Some(semi) if semi > i + 1 => ("", semi + 1),
+                        _ => ("&", i + 1),
+                    }
+                }
+            },
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if copied < i {
+            f(copied..i, &text[copied..i]);
+        }
+        if !replacement.is_empty() {
+            f(i..next, replacement);
+        }
+        i = next;
+        copied = next;
+    }
+    if copied < bytes.len() {
+        f(copied..bytes.len(), &text[copied..]);
+    }
 }
 
 /// Strips HTML tags and entities like the Dart `stripHtmlIfNeeded`, with one
@@ -887,6 +1499,14 @@ fn is_breaking_tag(body: &[char]) -> bool {
 /// through the next `>` (kept verbatim if unterminated); an `&` is dropped
 /// through the next `;` only if at least one non-`;` char precedes it.
 pub fn strip_html_for_indexing(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for_each_html_stripped_piece(text, |piece| out.push_str(piece));
+    out
+}
+
+/// [`strip_html_for_indexing`] as the char-vector scan its stream must match.
+#[cfg(test)]
+pub(crate) fn strip_html_for_indexing_reference(text: &str) -> String {
     // Fast path: this runs on every corpus line at indexing time, and a line
     // with no markup at all needs none of the passes (or allocations) below.
     if !text.contains(['<', '&']) {
@@ -912,7 +1532,7 @@ pub fn strip_html_for_indexing(text: &str) -> String {
             '<' => {
                 // `<[^>]*>` — find the closing `>`; drop the whole span.
                 if let Some(close) = chars[i + 1..].iter().position(|&c| c == '>') {
-                    if is_breaking_tag(&chars[i + 1..i + 1 + close]) {
+                    if tag_breaks_word_chars(&chars, i, i + 1 + close) {
                         out.push(' ');
                     }
                     i += close + 2; // past the '>'
@@ -941,14 +1561,158 @@ pub fn strip_html_for_indexing(text: &str) -> String {
     out
 }
 
-/// Fused fold(presentation forms) → strip(attached marks) → collapse
-/// whitespace, in a single pass with one output allocation. Semantically
-/// identical to `collapse_whitespace(&strip_attached_marks(
-/// &fold_presentation_forms(s)))` (verified by the ingestion parity tests) —
-/// fusing matters because this runs on every line of the corpus. `drop`
-/// filters extra characters before folding (the PDF path drops invisibles);
-/// `strip_marks: false` keeps nikud/cantillation (the vocalized field).
-fn fold_strip_collapse(s: &str, strip_marks: bool, drop: impl Fn(char) -> bool) -> String {
+/// Whitespace runs collapsed to one space, none leading or trailing.
+struct Collapsed {
+    out: String,
+    pending_space: bool,
+}
+
+impl Collapsed {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            out: String::with_capacity(capacity),
+            pending_space: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, c: char) {
+        if c.is_whitespace() {
+            if !self.out.is_empty() {
+                self.pending_space = true;
+            }
+        } else {
+            if self.pending_space {
+                self.out.push(' ');
+                self.pending_space = false;
+            }
+            self.out.push(c);
+        }
+    }
+
+    /// [`Self::push`] of each char of `run`, a run [`plain_run_len`] vouched for.
+    #[inline]
+    fn push_plain(&mut self, run: &str) {
+        if self.pending_space {
+            self.out.push(' ');
+            self.pending_space = false;
+        }
+        self.out.push_str(run);
+    }
+}
+
+/// Bytes at the start of `bytes` that every normalization copies unchanged: printable
+/// ASCII and the Hebrew block from U+05C8 on (letters, geresh, gershayim) — no whitespace,
+/// attached mark, presentation form or invisible among them.
+#[inline]
+fn plain_run_len(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x21..=0x7E => i += 1,
+            0xD7 if matches!(bytes.get(i + 1), Some(0x88..=0xBF)) => i += 2,
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Calls `run` with the runs [`plain_run_len`] finds in `piece`, and `other` with every
+/// other char.
+#[inline]
+fn for_each_run(piece: &str, mut run: impl FnMut(&str), mut other: impl FnMut(char)) {
+    let bytes = piece.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let len = plain_run_len(&bytes[i..]);
+        if len > 0 {
+            run(&piece[i..i + len]);
+            i += len;
+            continue;
+        }
+        let c = piece[i..].chars().next().expect("on a char boundary");
+        other(c);
+        i += c.len_utf8();
+    }
+}
+
+/// Feeds `f` `c` with its presentation form decomposed.
+#[inline]
+fn for_each_folded(c: char, mut f: impl FnMut(char)) {
+    match fold_presentation_form(c) {
+        Some(folded) => folded.chars().for_each(f),
+        None => f(c),
+    }
+}
+
+/// HTML strip → fold presentation forms → strip attached marks (`strip_marks`) → collapse
+/// whitespace, in one pass. `drop` filters characters before folding (the PDF path drops
+/// invisibles).
+fn normalize_one_pass(input: &str, strip_marks: bool, drop: impl Fn(char) -> bool) -> String {
+    let out = std::cell::RefCell::new(Collapsed::with_capacity(input.len()));
+    for_each_html_stripped_piece(input, |piece| {
+        for_each_run(
+            piece,
+            |run| out.borrow_mut().push_plain(run),
+            |c| {
+                if drop(c) {
+                    return;
+                }
+                for_each_folded(c, |c| {
+                    if !(strip_marks && is_attached_mark(c)) {
+                        out.borrow_mut().push(c);
+                    }
+                });
+            },
+        );
+    });
+    out.into_inner().out
+}
+
+/// Both texts a line is indexed as, in one pass: [`normalize_text_for_indexing`], and
+/// [`normalize_vocalized_text_for_indexing`] when the line carries attached marks
+/// ([`contains_attached_marks`]) and it is not empty.
+pub fn normalize_line_for_indexing(input: &str) -> (String, Option<String>) {
+    if !contains_attached_marks(input) {
+        return (normalize_one_pass(input, true, |_| false), None);
+    }
+    let out = std::cell::RefCell::new((
+        Collapsed::with_capacity(input.len()),
+        Collapsed::with_capacity(input.len()),
+    ));
+    for_each_html_stripped_piece(input, |piece| {
+        for_each_run(
+            piece,
+            |run| {
+                let (plain, vocalized) = &mut *out.borrow_mut();
+                plain.push_plain(run);
+                vocalized.push_plain(run);
+            },
+            |c| {
+                let (plain, vocalized) = &mut *out.borrow_mut();
+                for_each_folded(c, |c| {
+                    if !is_attached_mark(c) {
+                        plain.push(c);
+                    }
+                    vocalized.push(c);
+                });
+            },
+        );
+    });
+    let (plain, vocalized) = out.into_inner();
+    let vocalized = (!vocalized.out.is_empty()).then_some(vocalized.out);
+    (plain.out, vocalized)
+}
+
+/// Fold presentation forms → strip attached marks → collapse whitespace, char by char,
+/// over text already stripped of HTML: what [`normalize_one_pass`] and
+/// [`normalize_line_for_indexing`] must produce after [`strip_html_for_indexing_reference`].
+#[cfg(test)]
+pub(crate) fn fold_strip_collapse(
+    s: &str,
+    strip_marks: bool,
+    drop: impl Fn(char) -> bool,
+) -> String {
     let mut out = String::with_capacity(s.len());
     // Collapse+trim in one go: a whitespace run becomes a single pending
     // space, emitted only when more content follows (never leading/trailing).
@@ -985,11 +1749,37 @@ fn fold_strip_collapse(s: &str, strip_marks: bool, drop: impl Fn(char) -> bool) 
     out
 }
 
+/// Asserts that every one-pass normalization of `line` equals its separate passes.
+#[cfg(test)]
+pub(crate) fn assert_normalization_parity(line: &str) {
+    let html = strip_html_for_indexing_reference(line);
+    let plain = fold_strip_collapse(&html, true, |_| false);
+    let vocalized = contains_attached_marks(line)
+        .then(|| fold_strip_collapse(&html, false, |_| false))
+        .filter(|v| !v.is_empty());
+    assert_eq!(normalize_text_for_indexing(line), plain, "{line:?}");
+    assert_eq!(
+        normalize_vocalized_text_for_indexing(line),
+        fold_strip_collapse(&html, false, |_| false),
+        "{line:?}"
+    );
+    assert_eq!(
+        normalize_pdf_text_for_indexing(line),
+        fold_strip_collapse(&html, true, is_invisible_char),
+        "{line:?}"
+    );
+    assert_eq!(
+        normalize_line_for_indexing(line),
+        (plain, vocalized),
+        "{line:?}"
+    );
+}
+
 /// Full ingestion normalisation for text-book lines: strip HTML, decompose
 /// presentation forms, strip attached nikud/cantillation, collapse whitespace.
 /// Punctuation is intentionally preserved — it is shown in search results.
 pub fn normalize_text_for_indexing(input: &str) -> String {
-    fold_strip_collapse(&strip_html_for_indexing(input), true, |_| false)
+    normalize_one_pass(input, true, |_| false)
 }
 
 /// Ingestion normalisation for the vocalized field (`textVocalized`): like
@@ -998,14 +1788,14 @@ pub fn normalize_text_for_indexing(input: &str) -> String {
 /// ([`contains_attached_marks`]); the stored copy is what vocalized search
 /// results display.
 pub fn normalize_vocalized_text_for_indexing(input: &str) -> String {
-    fold_strip_collapse(&strip_html_for_indexing(input), false, |_| false)
+    normalize_one_pass(input, false, |_| false)
 }
 
 /// Ingestion normalisation for PDF text: like [`normalize_text_for_indexing`]
 /// but also drops bidi/zero-width invisibles OCR tends to leave behind
 /// ([`is_invisible_char`] — the Dart `_pdfInvisibleChars` set).
 pub fn normalize_pdf_text_for_indexing(input: &str) -> String {
-    fold_strip_collapse(&strip_html_for_indexing(input), true, is_invisible_char)
+    normalize_one_pass(input, true, is_invisible_char)
 }
 
 /// Heuristic mirroring the Dart `isProbablyGarbagePdfText`: after removing all
@@ -1059,6 +1849,10 @@ pub(crate) fn escape_regex(s: &str) -> String {
 
 /// Single-char form of [`escape_regex`], for builders that walk chars.
 fn push_escaped(out: &mut String, ch: char) {
+    if let Some(class) = typo_wildcard_class(ch) {
+        out.push_str(class);
+        return;
+    }
     if matches!(
         ch,
         '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
@@ -1101,12 +1895,20 @@ pub(crate) fn strip_quote_chars(s: &str) -> String {
 ///   מותרת (מצות ימצא מצוות).
 /// * **תקרה פר-אות** — לכל מילה עד [`MAX_EDITS_PER_LETTER`] עריכות של י
 ///   ועד כך של ו (בנפרד).
+/// * **לא משנים מילה** — אין השמטה והוספה של אותה אות באותו וריאנט (קודש
+///   ↛ קדוש); אין השמטת י/ו שלפני ה סופית (מצוה ↛ מצה); השמטה לא משאירה
+///   פחות משלוש אותיות, ומילה בת שלוש אותיות מקבלת רק ו אחרי האות הראשונה
+///   (כהן → כוהן; שבת ↛ שבות/שבית).
 /// * גרש/גרשיים נותרים ניתנים להשמטה בכל מיקום, ללא תקרה (התנהגות קודמת).
 ///
 /// הסדר: המילה המקורית, אחר כך וריאנטים של עריכה אחת (השמטות לפני הוספות,
 /// משמאל לימין), אחר כך שתי עריכות, וכן הלאה — כך שקיצוץ תקציב מהסוף משמר
 /// תמיד את הצורות הקרובות ביותר למה שהוקלד.
 pub(crate) fn generate_spelling_variations(word: &str, limit: usize) -> Vec<String> {
+    /// השמטה לעולם לא משאירה פחות אותיות מזה.
+    const MIN_SPELLING_LETTERS: usize = 3;
+    /// מילה קצרה מזה מקבלת לכל היותר ו אחרי האות הראשונה.
+    const MIN_SPELLING_INSERTION_LETTERS: usize = 4;
     /// תקרת עריכות לכל אות (י בנפרד, ו בנפרד) בווריאנט אחד.
     const MAX_EDITS_PER_LETTER: usize = 3;
     /// תקרת מועמדי-עריכה למילה — שומרת את חיפוש הקומבינציות פולינומיאלי
@@ -1129,6 +1931,7 @@ pub(crate) fn generate_spelling_variations(word: &str, limit: usize) -> Vec<Stri
     }
     let chars: Vec<char> = word.chars().collect();
     let n = chars.len();
+    let letters = chars.iter().filter(|c| !matches!(c, '\'' | '"')).count();
 
     // מועמדי עריכה בסדר דטרמיניסטי: השמטות משמאל לימין, אחר כך הוספות
     // (לכל מרווח: ו לפני י).
@@ -1136,12 +1939,14 @@ pub(crate) fn generate_spelling_variations(word: &str, limit: usize) -> Vec<Stri
     for (i, &c) in chars.iter().enumerate() {
         match c {
             'י' | 'ו' => {
-                // נציג השמטה אחד לכל רצף: האיבר הפנימי הראשון שלו.
+                // נציג השמטה אחד לכל רצף: האיבר הפנימי הראשון שלו. י/ו שלפני
+                // ה סופית עיצורית (מצוה, שתיה) — השמטתה יוצרת מילה אחרת (מצה).
                 let run_start = i == 0 || chars[i - 1] != c;
                 if run_start {
                     if let Some(del_at) = (i..n)
                         .take_while(|&j| chars[j] == c)
                         .find(|&j| j > 0 && j + 1 < n)
+                        .filter(|&j| !(j + 2 == n && chars[n - 1] == 'ה'))
                     {
                         edits.push(Edit::Del(del_at));
                     }
@@ -1151,9 +1956,15 @@ pub(crate) fn generate_spelling_variations(word: &str, limit: usize) -> Vec<Stri
             _ => {}
         }
     }
-    for gap in 1..n {
-        edits.push(Edit::Ins(gap, 'ו'));
-        edits.push(Edit::Ins(gap, 'י'));
+    // במילה בת שלוש אותיות כמעט כל הוספה יוצרת מילה אחרת (שבת→שבות/שבית);
+    // רק ו אחרי האות הראשונה היא כתיב מלא שכיח (כהן→כוהן, קדש→קודש).
+    if letters >= MIN_SPELLING_INSERTION_LETTERS {
+        for gap in 1..n {
+            edits.push(Edit::Ins(gap, 'ו'));
+            edits.push(Edit::Ins(gap, 'י'));
+        }
+    } else if letters == MIN_SPELLING_LETTERS && n == letters {
+        edits.push(Edit::Ins(1, 'ו'));
     }
     edits.truncate(MAX_EDIT_CANDIDATES);
     let m = edits.len();
@@ -1165,19 +1976,27 @@ pub(crate) fn generate_spelling_variations(word: &str, limit: usize) -> Vec<Stri
         let mut yod = 0usize;
         let mut vav = 0usize;
         let mut deleted = [false; 64];
+        let mut deleted_letters = 0usize;
         let mut gaps: Vec<usize> = Vec::new();
+        let mut removed: Vec<char> = Vec::new();
+        let mut added: Vec<char> = Vec::new();
         for &i in idx {
             match edits[i] {
                 Edit::Del(pos) => {
                     deleted[pos] = true;
+                    removed.push(chars[pos]);
                     match chars[pos] {
                         'י' => yod += 1,
                         'ו' => vav += 1,
                         _ => {}
                     }
+                    if !matches!(chars[pos], '\'' | '"') {
+                        deleted_letters += 1;
+                    }
                 }
                 Edit::Ins(gap, letter) => {
                     gaps.push(gap);
+                    added.push(letter);
                     match letter {
                         'י' => yod += 1,
                         _ => vav += 1,
@@ -1186,6 +2005,13 @@ pub(crate) fn generate_spelling_variations(word: &str, limit: usize) -> Vec<Stri
             }
         }
         if yod > MAX_EDITS_PER_LETTER || vav > MAX_EDITS_PER_LETTER {
+            return false;
+        }
+        // השמטה והוספה של אותה אות מזיזות אותה (קודש→קדוש) — מילה אחרת.
+        if removed.iter().any(|c| added.contains(c)) {
+            return false;
+        }
+        if letters - deleted_letters < MIN_SPELLING_LETTERS {
             return false;
         }
         // מועמדי ההוספה נוצרו ממוינים לפי מרווח, והקומבינציות שומרות סדר —
@@ -1314,13 +2140,109 @@ fn generate_common_typo_variations(word: &str) -> Vec<String> {
     out
 }
 
-/// Full edit-distance-1 expansion: common substitutions/transpositions, then
-/// single deletions, then single insertions. Capped at `max` variants.
+/// Typo tolerance by word length: no letters to spare in a word of up to
+/// two letters (אב would match א, ב, אם…), only the common letter confusions
+/// in a three-letter word, and the full edit distance 1 from four letters.
+const MIN_TYPO_SUBSTITUTION_LETTERS: usize = 3;
+const MIN_TYPO_EDIT_LETTERS: usize = 4;
+
+/// Typo wildcards — Unicode noncharacters — that [`push_escaped`] renders as
+/// a letter class, quotes never included: U+FDD0+i any letter but the i-th
+/// of [`typo_letters`], [`TYPO_ANY_LETTER`] any letter.
+const TYPO_OTHER_LETTER: char = '\u{FDD0}';
+const TYPO_ANY_LETTER: char = '\u{FDEE}';
+
+/// The letters of [`AFFIX_LETTER`] (quotes aside), in its class order.
+fn typo_letters() -> impl Iterator<Item = char> {
+    ('א'..='ת').chain('װ'..='ײ')
+}
+
+/// The wildcard that replaces `grapheme`: any letter but itself, so a
+/// substitution never matches the unchanged word (whose typed marks it would drop).
+fn typo_substitute(grapheme: &str) -> char {
+    match grapheme.chars().next() {
+        Some(c) => typo_letters()
+            .position(|l| l == c)
+            .and_then(|i| char::from_u32(TYPO_OTHER_LETTER as u32 + i as u32))
+            .unwrap_or(TYPO_ANY_LETTER),
+        None => TYPO_ANY_LETTER,
+    }
+}
+
+/// The class of every typo wildcard, indexed from [`TYPO_OTHER_LETTER`].
+fn typo_wildcard_classes() -> &'static [String] {
+    static CLASSES: OnceLock<Vec<String>> = OnceLock::new();
+    CLASSES.get_or_init(|| {
+        let ranges = |except: Option<char>| -> String {
+            let mut out = String::new();
+            for (lo, hi) in [('א', 'ת'), ('װ', 'ײ')] {
+                let parts = match except.filter(|c| (lo..=hi).contains(c)) {
+                    Some(c) => [(lo as u32, c as u32 - 1), (c as u32 + 1, hi as u32)],
+                    None => [(lo as u32, hi as u32), (1, 0)],
+                };
+                for (a, b) in parts.into_iter().filter(|(a, b)| a <= b) {
+                    out.push(char::from_u32(a).unwrap());
+                    if a < b {
+                        out.push('-');
+                        out.push(char::from_u32(b).unwrap());
+                    }
+                }
+            }
+            out
+        };
+        typo_letters()
+            .map(Some)
+            .chain([None])
+            .map(|except| format!("[{}]", ranges(except)))
+            .collect()
+    })
+}
+
+/// The class a typo wildcard stands for; `None` for any other char.
+fn typo_wildcard_class(ch: char) -> Option<&'static str> {
+    let i = (ch as u32).checked_sub(TYPO_OTHER_LETTER as u32)?;
+    typo_wildcard_classes().get(i as usize).map(String::as_str)
+}
+
+/// Letters of `word` that a typo may change: quotes and marks not counted.
+pub(crate) fn typo_letter_count(word: &str) -> usize {
+    word.chars()
+        .filter(|&c| !matches!(c, '\'' | '"') && !is_attached_mark(c))
+        .count()
+}
+
+/// Whether a word gets the full edit-distance-1 neighborhood (the engine's
+/// Levenshtein scan or [`generate_typo_variations`]' edits).
+pub(crate) fn takes_typo_edits(word: &str) -> bool {
+    typo_letter_count(word) >= MIN_TYPO_EDIT_LETTERS
+}
+
+/// Typo variants of `word`, original first, capped at `max`: by length (see
+/// [`MIN_TYPO_EDIT_LETTERS`]) nothing, the common letter confusions, or the
+/// full edit-distance-1 expansion — confusions/transpositions, then single
+/// deletions, then single insertions.
 fn generate_typo_variations(word: &str, max: usize) -> Vec<String> {
     if word.is_empty() {
         return vec![String::new()];
     }
+    let letters = typo_letter_count(word);
+    if letters < MIN_TYPO_SUBSTITUTION_LETTERS {
+        return vec![word.to_string()];
+    }
     let graphemes: Vec<&str> = word.graphemes(true).collect();
+    if letters < MIN_TYPO_EDIT_LETTERS {
+        let mut out = vec![word.to_string()];
+        let mut seen: HashSet<String> = HashSet::from([word.to_string()]);
+        for (i, &g) in graphemes.iter().enumerate() {
+            for &sub in typo_substitutions(g) {
+                let mut v = graphemes.clone();
+                v[i] = sub;
+                push_unique(&mut out, &mut seen, v.concat());
+            }
+        }
+        out.truncate(max.max(1));
+        return out;
+    }
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -1361,71 +2283,333 @@ fn generate_typo_variations(word: &str, max: usize) -> Vec<String> {
     out
 }
 
-// ── Single-word regex pattern builders ────────────────────────────────────
+/// The whole edit distance 1 that [`generate_typo_variations`] samples: one
+/// wildcard root per substitution and per insertion, then the transpositions
+/// and deletions. Empty below [`MIN_TYPO_EDIT_LETTERS`]. Each root is built
+/// only when requested, so a budget can stop before allocating the whole
+/// quadratic edit neighborhood of a long word.
+fn generate_typo_edits(word: &str) -> impl Iterator<Item = String> + '_ {
+    enum Edit {
+        Substitute(usize),
+        Insert(usize),
+        Transpose(usize),
+        Delete(usize),
+    }
+
+    let enabled = typo_letter_count(word) >= MIN_TYPO_EDIT_LETTERS;
+    let graphemes: Vec<(usize, &str)> = word.grapheme_indices(true).collect();
+    let n = graphemes.len();
+    let edits = (0..n)
+        .map(Edit::Substitute)
+        // Beginning and end first, then the interior positions.
+        .chain([0, n].into_iter().chain(1..n).map(Edit::Insert))
+        .chain((0..n.saturating_sub(1)).map(Edit::Transpose))
+        .chain((0..n).map(Edit::Delete));
+    let mut seen = HashSet::new();
+    edits
+        .take(if enabled { usize::MAX } else { 0 })
+        .filter_map(move |edit| {
+            let (at, len) = match edit {
+                Edit::Substitute(at) | Edit::Delete(at) => (at, 1),
+                Edit::Insert(at) => (at, 0),
+                Edit::Transpose(at) => {
+                    if graphemes[at].1 == graphemes[at + 1].1 {
+                        return None;
+                    }
+                    (at, 2)
+                }
+            };
+            let boundary = |i| graphemes.get(i).map_or(word.len(), |&(start, _)| start);
+            let mut variant = String::with_capacity(word.len() + TYPO_ANY_LETTER.len_utf8());
+            variant.push_str(&word[..boundary(at)]);
+            match edit {
+                Edit::Substitute(at) => variant.push(typo_substitute(graphemes[at].1)),
+                Edit::Insert(_) => variant.push(TYPO_ANY_LETTER),
+                Edit::Transpose(at) => {
+                    variant.push_str(graphemes[at + 1].1);
+                    variant.push_str(graphemes[at].1);
+                }
+                Edit::Delete(_) => {}
+            }
+            variant.push_str(&word[boundary(at + len)..]);
+            seen.insert(variant.clone()).then_some(variant)
+        })
+}
+
+// ── Affix arms: the one source of the morphology options ──────────────────
 //
-// All patterns are whole-term (no `^`/`$`) and use bounded wildcards instead
-// of `.*` so the tantivy-fst scanner visits a bounded portion of the term
-// dictionary.
+// Every option that surrounds a root — prefix/suffix windows, grammatical
+// prefixes/suffixes, partial word, Aramaic prefixes — becomes `AffixArm`s:
+// a regex before the root, the root form, a regex after it. Search patterns
+// (plain and vocalized) and the display highlight all render the same arms.
+// Windows are bounded (`{0,k}`) so a scan visits a bounded slice of the
+// term dictionary.
 
-fn grammatical_prefix_pattern(root: &str) -> String {
-    if root.is_empty() {
-        return String::new();
-    }
-    format!("{}{}", GRAM_PREFIX_GROUP, escape_regex(root))
+/// One way a root form may be surrounded. `core` is the literal root form
+/// (vocalized on the vocalized path); `lead`/`trail` are regexes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AffixArm {
+    pub(crate) lead: String,
+    pub(crate) core: String,
+    pub(crate) trail: String,
 }
 
-fn grammatical_suffix_pattern(root: &str) -> String {
-    if root.is_empty() {
-        return String::new();
+/// Render adjacent arms with the same prefix as `lead(?:core|stem+trail)`.
+/// In particular, a final letter's bare and suffixed forms must not each pay
+/// for the entire prefix group in the phrase budget. Keep the arms themselves
+/// separate: display highlighting still needs each literal core and its affixes.
+fn render_affix_arms(arms: Vec<AffixArm>, core: impl Fn(&str) -> String) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for arm in arms {
+        let body = format!("{}{}", core(&arm.core), arm.trail);
+        if let Some((lead, bodies)) = groups.last_mut() {
+            if *lead == arm.lead {
+                bodies.push(body);
+                continue;
+            }
+        }
+        groups.push((arm.lead, vec![body]));
     }
-    format!("{}{}", escape_regex(root), SUFFIX_PATTERN)
+    groups
+        .into_iter()
+        .flat_map(|(lead, bodies)| {
+            // An inner alternation costs a wrapper when spelling forms are
+            // joined outside it. Keep the original flat arms unless sharing
+            // the prefix saves at least that cost (in particular, an empty
+            // prefix must not add a wrapper around every spelling form).
+            if bodies.len() > 1 && budget_chars(&lead) * (bodies.len() - 1) >= "(?:)".len() {
+                vec![format!("{lead}{}", alternation(bodies))]
+            } else {
+                bodies
+                    .into_iter()
+                    .map(|body| format!("{lead}{body}"))
+                    .collect()
+            }
+        })
+        .collect()
 }
 
-fn full_morphological_pattern(root: &str) -> String {
-    if root.is_empty() {
-        return String::new();
-    }
-    format!(
-        "{}{}{}",
-        PREFIX_GROUP,
-        escape_regex(root),
-        FULL_SUFFIX_PATTERN
-    )
-}
-
-/// Bounded prefix-search: `.{0,k}` before the root, where `k` shrinks as the
-/// root grows (shorter root → more room for prefix content).
-fn user_prefix_pattern(root: &str) -> String {
-    let window = match root.chars().count() {
-        0 => return String::new(),
+fn user_prefix_window(root_len: usize) -> usize {
+    match root_len {
+        0 => 0,
         1 => 5,
         2 => 4,
         _ => 3,
-    };
-    format!(".{{0,{}}}{}", window, escape_regex(root))
+    }
 }
 
-/// Bounded suffix-search: `.{0,k}` after the root.
-fn user_suffix_pattern(root: &str) -> String {
-    let window = match root.chars().count() {
-        0 => return String::new(),
+fn user_suffix_window(root_len: usize) -> usize {
+    match root_len {
+        0 => 0,
         1 => 7,
         2 => 6,
         _ => 5,
-    };
-    format!("{}.{{0,{}}}", escape_regex(root), window)
-}
-
-/// Bounded anywhere-in-word: `.{0,k}` on both sides.
-fn partial_word_pattern(root: &str) -> String {
-    if root.is_empty() {
-        return String::new();
     }
-    let window = if root.chars().count() <= 3 { 3 } else { 2 };
-    format!(".{{0,{w}}}{}.{{0,{w}}}", escape_regex(root), w = window)
 }
 
-// ── ארמית: שקילות אות סופית + קידומות ─────────────────────────────────────
+fn partial_word_window(root_len: usize) -> usize {
+    if root_len <= 3 {
+        3
+    } else {
+        2
+    }
+}
+
+/// What a prefix/suffix window may add around the root: a Hebrew letter
+/// (Yiddish digraphs included) or a geresh/gershayim, in the index's ASCII
+/// form — never a digit, a Latin letter or another script.
+const AFFIX_LETTER: &str = "[א-תװ-ײ\"']";
+
+/// Digits a window before the root also admits: a footnote number glued to the word
+/// (`28שבת`, `154רמב"ם`).
+const NOTE_DIGITS: &str = "[0-9]*";
+
+/// A branch's length against the char budget: [`AFFIX_LETTER`] and the typo wildcard
+/// classes cost as the one `.` they narrow, so narrowing a window does not crowd typo
+/// branches out of a phrase word, and [`NOTE_DIGITS`] costs nothing.
+fn budget_chars(branch: &str) -> usize {
+    let classes: usize = typo_wildcard_classes()
+        .iter()
+        .map(String::as_str)
+        .chain([AFFIX_LETTER])
+        .map(|class| branch.matches(class).count() * (class.chars().count() - 1))
+        .sum();
+    branch.chars().count()
+        - classes
+        - branch.matches(NOTE_DIGITS).count() * NOTE_DIGITS.chars().count()
+}
+
+/// Up to `n` letters before or after the root.
+fn affix_window(n: usize, voc: bool) -> String {
+    affix_window_between(0, n, voc)
+}
+
+/// Between `min` and `max` letters. On the vocalized dictionary each unit is
+/// a letter plus its attached marks — a window over chars would be spent on
+/// marks (three vocalized letters are 6–9 chars).
+fn affix_window_between(min: usize, max: usize, voc: bool) -> String {
+    if voc {
+        format!("(?:{AFFIX_LETTER}{VOC_FREE_MARKS}){{{min},{max}}}")
+    } else {
+        format!("{AFFIX_LETTER}{{{min},{max}}}")
+    }
+}
+
+fn prefix_group(first: &[&str], voc: bool) -> String {
+    format!(
+        "{}{}{}",
+        optional_alts_group(first, voc),
+        optional_alts_group(GRAM_PREFIX_ALTS_B, voc),
+        optional_alts_group(HE_ALTS, voc)
+    )
+}
+
+fn alternation(parts: Vec<String>) -> String {
+    match parts.len() {
+        0 => String::new(),
+        1 => parts.into_iter().next().unwrap(),
+        _ => format!("(?:{})", parts.join("|")),
+    }
+}
+
+/// Letters of `root`, attached marks not counted.
+fn base_len(root: &str) -> usize {
+    root.chars().filter(|&c| !is_attached_mark(c)).count()
+}
+
+/// The affix arms of one root form under `flags`: prefix and suffix options
+/// compose — each side is the union of its selected options.
+pub(crate) fn affix_arms(root: &str, flags: &WordFlags, voc: bool) -> Vec<AffixArm> {
+    let letters = base_len(root);
+    if letters == 0 {
+        return Vec::new();
+    }
+    let abbreviation = root.contains(['\'', '"']);
+    let gram_suffix =
+        flags.gram_suffix && (abbreviation || letters >= MIN_GRAM_SUFFIX_ROOT_LETTERS);
+    let mut arms = Vec::new();
+    let both_windows = flags.partial || (flags.prefix && flags.suffix);
+    let mut leads = Vec::new();
+    let mut trail_window = None;
+    if both_windows {
+        leads.push(format!(
+            "{NOTE_DIGITS}{}",
+            affix_window(partial_word_window(letters), voc)
+        ));
+        trail_window = Some(partial_word_window(letters));
+    } else {
+        if flags.prefix {
+            leads.push(format!(
+                "{NOTE_DIGITS}{}",
+                affix_window(user_prefix_window(letters), voc)
+            ));
+        }
+        if flags.suffix {
+            trail_window = Some(user_suffix_window(letters));
+        }
+    }
+    // The Aramaic group contains the grammatical one, with no root-letter floor. A separate
+    // Aramaic arm would double every branch and push typo variants out of the char budget.
+    if flags.aramaic_prefix {
+        leads.push(prefix_group(ARAMAIC_PREFIX_ALTS_A, voc));
+    } else if flags.gram_prefix && (abbreviation || letters >= MIN_GRAM_PREFIX_ROOT_LETTERS) {
+        leads.push(prefix_group(GRAM_PREFIX_ALTS_A, voc));
+    }
+    let lead = alternation(leads);
+    for (core, trail) in suffix_sides(root, letters, trail_window, gram_suffix, voc) {
+        let arm = AffixArm {
+            lead: lead.clone(),
+            core,
+            trail,
+        };
+        if !arms.contains(&arm) {
+            arms.push(arm);
+        }
+    }
+    arms
+}
+
+/// The final-letter forms of the root letters, before a suffix.
+fn base_form_of_final(c: char) -> Option<char> {
+    match c {
+        'ך' => Some('כ'),
+        'ם' => Some('מ'),
+        'ן' => Some('נ'),
+        'ף' => Some('פ'),
+        'ץ' => Some('צ'),
+        _ => None,
+    }
+}
+
+/// Byte index and char of the root's last letter (marks skipped).
+fn last_letter(root: &str) -> Option<(usize, char)> {
+    root.char_indices()
+        .rev()
+        .find(|&(_, c)| !is_attached_mark(c))
+}
+
+/// Past-tense endings suit a verb-sized root (3–4 letters) that does not
+/// end in ה or ת, whose past forms change shape (עשה→עשיתי, כרת→כרתי).
+fn takes_verb_suffixes(root: &str, letters: usize) -> bool {
+    (3..=4).contains(&letters)
+        && !root.contains(['\'', '"'])
+        && last_letter(root).is_some_and(|(_, c)| c != 'ה' && c != 'ת')
+}
+
+/// The `(root form, trail)` pairs of the suffix options. Before a suffix a
+/// final letter takes its base form (מלך→מלכים), and a final ה gives way to
+/// ת/ות under the grammatical suffixes (תורה→תורתו/תורות, never תורהו).
+fn suffix_sides(
+    root: &str,
+    letters: usize,
+    window: Option<usize>,
+    gram: bool,
+    voc: bool,
+) -> Vec<(String, String)> {
+    if window.is_none() && !gram {
+        return vec![(root.to_string(), String::new())];
+    }
+    let mut suffixes: Vec<&str> = GRAM_SUFFIX_ALTS.to_vec();
+    if takes_verb_suffixes(root, letters) {
+        suffixes.extend(VERB_SUFFIX_ALTS);
+    }
+    let (at, last) = last_letter(root).expect("a root with letters");
+    if let Some(base) = base_form_of_final(last) {
+        let stem = format!("{}{base}{}", &root[..at], &root[at + last.len_utf8()..]);
+        let mut required = Vec::new();
+        if let Some(n) = window {
+            required.push(affix_window_between(1, n, voc));
+        }
+        if gram {
+            required.push(alts_group(&suffixes, voc));
+        }
+        return vec![
+            (root.to_string(), String::new()),
+            (stem, alternation(required)),
+        ];
+    }
+    let window = window.map(|n| affix_window(n, voc));
+    if last == 'ה' && gram {
+        return vec![
+            (root.to_string(), window.unwrap_or_default()),
+            (
+                root[..at].to_string(),
+                format!(
+                    "{}{}",
+                    alts_group(HE_STEM_ALTS, voc),
+                    optional_alts_group(&suffixes, voc)
+                ),
+            ),
+        ];
+    }
+    let mut trails: Vec<String> = window.into_iter().collect();
+    if gram {
+        trails.push(optional_alts_group(&suffixes, voc));
+    }
+    vec![(root.to_string(), alternation(trails))]
+}
+
+// ── ארמית: שקילות אות סופית ───────────────────────────────────────────────
 
 /// וריאנט השקילות הארמית של האות הסופית: ה↔א (מלכה↔מלכא), ם↔ן
 /// (חכמים↔חכמין). `None` כשהמילה לא מסתיימת באחת מהאותיות האלה.
@@ -1452,56 +2636,20 @@ pub(crate) fn aramaic_root_variants(word: &str) -> Vec<String> {
     out
 }
 
-/// הענף הארמי הבסיסי: קבוצת הקידומות הדקדוקית (שנושאת את הצורות הארמיות
-/// ד/דא/א, ולכן גם כד/אד/מד דרך המשבצת השנייה) לפני השורש. זהה ל-
-/// [`grammatical_prefix_pattern`] — קיים כשם נפרד כדי שקריאת הקוד של מסלול
-/// הארמית לא תתלה בסמנטיקה של "קידומות דקדוקיות".
-fn aramaic_prefix_pattern(root: &str) -> String {
-    grammatical_prefix_pattern(root)
-}
-
-/// כמו [`aramaic_prefix_pattern`] בתוספת סיומות דקדוקיות — משמש כשסומנו
-/// גם ארמית וגם "סיומות דקדוקיות", כדי שצורה עם קידומת ארמית *וגם* סיומת
-/// (ודמלכתא) לא תיפול בין שני הענפים.
-fn aramaic_prefix_suffix_pattern(root: &str) -> String {
-    if root.is_empty() {
-        return String::new();
+/// Spelling variants fan through the grammatical arms at a tighter cap than
+/// through the plain windows (denser patterns per variant).
+fn spelling_limit(flags: &WordFlags) -> usize {
+    if flags.gram_prefix || flags.gram_suffix || flags.aramaic_prefix {
+        MAX_GRAMMATICAL_SPELLING_BRANCHES
+    } else {
+        MAX_SPELLING_BRANCHES
     }
-    format!(
-        "{}{}{}",
-        GRAM_PREFIX_GROUP,
-        escape_regex(root),
-        SUFFIX_PATTERN
-    )
 }
 
-/// Joins spelling variants each through a builder, wrapped in a non-capturing
-/// group. The spelling-only case passes [`escape_regex`] as the builder.
-fn join_spelling(word: &str, limit: usize, build: fn(&str) -> String) -> String {
-    let branches: Vec<String> = generate_spelling_variations(word, limit)
-        .into_iter()
-        .map(|v| build(&v))
-        .collect();
-    format!("(?:{})", branches.join("|"))
-}
-
-/// The core decision tree that maps a root word + [`WordFlags`] to a single
-/// tantivy-fst regex pattern. Priority order is preserved from the original
-/// Dart `createSearchPattern`.
-///
-/// אפשרויות הארמית מפוצלות: "סיומות ארמיות" מרחיבה את השורש לווריאנטי
-/// השקילות הסופית (מלכה↔מלכא), ו"קידומות ארמיות" עוטפת כל וריאנט בענף
-/// הקידומות הארמי (וסיומות דקדוקיות אם סומנו). כשסומנה גם אפשרות הרחבה
-/// נוספת (חלון קידומת חופשית, חלק ממילה וכו'), ענף עץ-הבסיס מתלווה לכל
-/// וריאנט כדי ששאר האפשרויות ימשיכו לחול גם עליו.
+/// The whole-term pattern of one root under `flags`: every root form —
+/// the Aramaic final-letter variants ("סיומות ארמיות"), each fanned out into
+/// its כתיב מלא/חסר variants — through its affix arms, as one alternation.
 fn word_to_pattern(root: &str, flags: &WordFlags) -> String {
-    if root.is_empty() {
-        return String::new();
-    }
-    if !flags.aramaic_prefix && !flags.aramaic_suffix {
-        return word_to_pattern_base(root, flags);
-    }
-    // סיומות ארמיות: השורש + וריאנט השקילות; בלעדיהן — השורש בלבד.
     let variants = if flags.aramaic_suffix {
         aramaic_root_variants(root)
     } else {
@@ -1510,87 +2658,18 @@ fn word_to_pattern(root: &str, flags: &WordFlags) -> String {
     let mut branches: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for variant in &variants {
-        if flags.aramaic_prefix {
-            let aramaic_builder: fn(&str) -> String = if flags.gram_suffix {
-                aramaic_prefix_suffix_pattern
-            } else {
-                aramaic_prefix_pattern
-            };
-            let aramaic_branch = if flags.spelling {
-                join_spelling(variant, 10, aramaic_builder)
-            } else {
-                aramaic_builder(variant)
-            };
-            push_unique(&mut branches, &mut seen, aramaic_branch);
-            // הענף הארמי כבר מכסה את הצורה המדויקת (הקידומות אופציונליות),
-            // אז ענף הבסיס מתווסף רק כשיש אפשרות הרחבה שהענף לא נושא.
-            if flags.expands_besides_aramaic() {
-                push_unique(
-                    &mut branches,
-                    &mut seen,
-                    word_to_pattern_base(variant, flags),
-                );
+        let forms = if flags.spelling {
+            generate_spelling_variations(variant, spelling_limit(flags))
+        } else {
+            vec![variant.clone()]
+        };
+        for form in forms {
+            for pattern in render_affix_arms(affix_arms(&form, flags, false), escape_regex) {
+                push_unique(&mut branches, &mut seen, pattern);
             }
-        } else {
-            // סיומות בלבד: כל וריאנט עובר את עץ-הבסיס המלא (ליטרל כשאין
-            // אפשרויות נוספות), כך ששאר האפשרויות חלות על שתי הצורות.
-            push_unique(
-                &mut branches,
-                &mut seen,
-                word_to_pattern_base(variant, flags),
-            );
         }
     }
-    if branches.len() == 1 {
-        branches.into_iter().next().unwrap()
-    } else {
-        format!("(?:{})", branches.join("|"))
-    }
-}
-
-/// עץ ההחלטות ללא ארמית — הגוף ההיסטורי של [`word_to_pattern`].
-fn word_to_pattern_base(root: &str, flags: &WordFlags) -> String {
-    if root.is_empty() {
-        return String::new();
-    }
-    if flags.spelling {
-        // With spelling: fan each variant through the appropriate morphological
-        // builder (or just escape if no morphological option is set).
-        if flags.prefix && flags.suffix {
-            join_spelling(root, MAX_SPELLING_BRANCHES, partial_word_pattern)
-        } else if flags.gram_prefix && flags.gram_suffix {
-            join_spelling(root, 4, full_morphological_pattern)
-        } else if flags.prefix {
-            join_spelling(root, MAX_SPELLING_BRANCHES, user_prefix_pattern)
-        } else if flags.suffix {
-            join_spelling(root, MAX_SPELLING_BRANCHES, user_suffix_pattern)
-        } else if flags.gram_prefix {
-            join_spelling(root, 10, grammatical_prefix_pattern)
-        } else if flags.gram_suffix {
-            join_spelling(root, 6, grammatical_suffix_pattern)
-        } else if flags.partial {
-            join_spelling(root, MAX_SPELLING_BRANCHES, partial_word_pattern)
-        } else {
-            // Spelling only: alternation of the escaped variants themselves.
-            join_spelling(root, MAX_SPELLING_BRANCHES, escape_regex)
-        }
-    } else if flags.prefix && flags.suffix {
-        partial_word_pattern(root)
-    } else if flags.gram_prefix && flags.gram_suffix {
-        full_morphological_pattern(root)
-    } else if flags.prefix {
-        user_prefix_pattern(root)
-    } else if flags.suffix {
-        user_suffix_pattern(root)
-    } else if flags.gram_prefix {
-        grammatical_prefix_pattern(root)
-    } else if flags.gram_suffix {
-        grammatical_suffix_pattern(root)
-    } else if flags.partial {
-        partial_word_pattern(root)
-    } else {
-        escape_regex(root)
-    }
+    alternation(branches)
 }
 
 // ── Vocalized (nikud/te'amim) query patterns ───────────────────────────────
@@ -1598,8 +2677,8 @@ fn word_to_pattern_base(root: &str, flags: &WordFlags) -> String {
 // The vocalized field (`textVocalized`) indexes surface forms WITH their
 // attached marks, so a vocalized query compiles to a whole-term regex over
 // that dictionary. The matching contract is "הוקלד → חייב; לא הוקלד →
-// חופשי": every typed mark of an enabled class must appear, in order; any
-// other attached mark in the term is free. A base letter therefore becomes
+// חופשי": every typed mark of an enabled class must appear, in canonical
+// order; any other attached mark in the term is free. A base letter therefore becomes
 // `X[marks]*` and a required mark `m[marks]*` — the free class overlaps the
 // required mark, which is harmless under DFA acceptance.
 
@@ -1612,8 +2691,10 @@ fn word_to_pattern_base(root: &str, flags: &WordFlags) -> String {
 pub(crate) const VOC_FREE_MARKS: &str = "[\u{0300}-\u{036F}\u{0591}-\u{05C7}]*";
 
 /// Whole-term pattern for one vocalized query token: typed marks of an
-/// enabled class are required in order, everything else is free.
+/// enabled class are required in canonical order (as the tokenizer indexes
+/// them), everything else is free.
 pub(crate) fn vocalized_token_pattern(token: &str, voc: &VocalizedFlags) -> String {
+    let token = canonical_mark_order(token);
     let mut out = String::with_capacity(token.len() * 4);
     for c in token.chars() {
         if is_general_combining_mark(c) {
@@ -1644,129 +2725,9 @@ pub(crate) fn vocalized_free_pattern(base: &str) -> String {
     vocalized_token_pattern(base, &VocalizedFlags::default())
 }
 
-/// Bounded window of `n` letter-units on the vocalized dictionary. Each unit
-/// is one char plus its attached marks — a bare `.{{0,n}}` would spend the
-/// window on marks (three vocalized letters are 6–9 chars). The unit's `.`
-/// can itself consume a mark, over-accepting slightly; the term dictionary
-/// constrains what actually matches.
-fn voc_window(n: usize) -> String {
-    format!("(?:.{VOC_FREE_MARKS}){{0,{n}}}")
-}
-
-/// A vocalized root ready for affix composition: its whole-term pattern
-/// (marks required or free) plus the mark-free letter count that sizes the
-/// affix windows exactly like the plain path sizes them from `root`.
-struct VocCore {
-    pattern: String,
-    base_len: usize,
-}
-
-fn voc_user_prefix(core: &VocCore) -> String {
-    let window = match core.base_len {
-        0 => return String::new(),
-        1 => 5,
-        2 => 4,
-        _ => 3,
-    };
-    format!("{}{}", voc_window(window), core.pattern)
-}
-
-fn voc_user_suffix(core: &VocCore) -> String {
-    let window = match core.base_len {
-        0 => return String::new(),
-        1 => 7,
-        2 => 6,
-        _ => 5,
-    };
-    format!("{}{}", core.pattern, voc_window(window))
-}
-
-fn voc_partial(core: &VocCore) -> String {
-    if core.base_len == 0 {
-        return String::new();
-    }
-    let w = if core.base_len <= 3 { 3 } else { 2 };
-    format!("{}{}{}", voc_window(w), core.pattern, voc_window(w))
-}
-
-// The grammatical affix groups, as alternative lists. The plain-path string
-// constants above stay the source of truth for the mark-free field; these
-// arrays exist so the vocalized builders can interleave free-mark runs into
-// every alternative, and parity tests assert the mark-free rendering of each
-// array equals its string constant — the two forms cannot drift apart.
-const GRAM_PREFIX_ALTS_A: &[&str] = &["ו", "מ", "דא", "א", "כש", "כ", "ב", "ש", "ל", "ה", "ד"];
-const GRAM_PREFIX_ALTS_B: &[&str] = &["כ", "ב", "ש", "ל", "ה", "ד"];
-const PREFIX_ALTS_A: &[&str] = &["ו", "מ", "כ", "ב", "ש", "ל", "ה", "ד"];
-const HE_ALTS: &[&str] = &["ה"];
-const SUFFIX_ALTS: &[&str] = &[
-    "ותי",
-    "ותיך",
-    "ותיו",
-    "ותיה",
-    "ותינו",
-    "ותיכם",
-    "ותיכן",
-    "ותיהם",
-    "ותיהן",
-    "יי",
-    "יך",
-    "יו",
-    "יה",
-    "ינו",
-    "יכם",
-    "יכן",
-    "יהם",
-    "יהן",
-    "י",
-    "ך",
-    "ו",
-    "ה",
-    "נו",
-    "כם",
-    "כן",
-    "ם",
-    "ן",
-    "ים",
-    "ות",
-];
-const FULL_SUFFIX_ALTS: &[&str] = &[
-    "ותי",
-    "ותיך",
-    "ותיו",
-    "ותיה",
-    "ותינו",
-    "ותיכם",
-    "ותיכן",
-    "ותיהם",
-    "ותיהן",
-    "יות",
-    "יי",
-    "יך",
-    "יו",
-    "יה",
-    "יא",
-    "תא",
-    "ינו",
-    "יכם",
-    "יכן",
-    "יהם",
-    "יהן",
-    "י",
-    "ך",
-    "ו",
-    "ה",
-    "נו",
-    "כם",
-    "כן",
-    "ם",
-    "ן",
-    "ים",
-    "ות",
-];
-
-/// `(?:a|b|…)?` over the alternatives; `voc` interleaves free-mark runs so a
+/// `(?:a|b|…)` over the alternatives; `voc` interleaves free-mark runs so a
 /// vocalized affix (וּ, בְּ…) still matches.
-fn optional_alts_group(alts: &[&str], voc: bool) -> String {
+fn alts_group(alts: &[&str], voc: bool) -> String {
     let inner: Vec<String> = alts
         .iter()
         .map(|a| {
@@ -1777,87 +2738,23 @@ fn optional_alts_group(alts: &[&str], voc: bool) -> String {
             }
         })
         .collect();
-    format!("(?:{})?", inner.join("|"))
+    format!("(?:{})", inner.join("|"))
 }
 
-fn voc_gram_prefix_group() -> String {
-    format!(
-        "{}{}{}",
-        optional_alts_group(GRAM_PREFIX_ALTS_A, true),
-        optional_alts_group(GRAM_PREFIX_ALTS_B, true),
-        optional_alts_group(HE_ALTS, true)
-    )
+/// [`alts_group`], optional.
+fn optional_alts_group(alts: &[&str], voc: bool) -> String {
+    format!("{}?", alts_group(alts, voc))
 }
 
-fn voc_prefix_group() -> String {
-    format!(
-        "{}{}{}",
-        optional_alts_group(PREFIX_ALTS_A, true),
-        optional_alts_group(GRAM_PREFIX_ALTS_B, true),
-        optional_alts_group(HE_ALTS, true)
-    )
-}
-
-/// Vocalized counterpart of [`word_to_pattern`]'s morphological decision
-/// tree. Spelling is intentionally absent: on the vocalized path spelling
-/// variants are generated on the mark-free base and fed through here as
-/// their own cores (see [`build_word_regex_vocalized`]).
-fn word_to_pattern_vocalized(core: &VocCore, flags: &WordFlags) -> String {
-    if core.base_len == 0 {
-        return String::new();
-    }
-    if flags.aramaic_prefix {
-        // המראה המנוקדת של זרוע הקידומות הארמיות ב-[`word_to_pattern`]:
-        // קבוצת הקידומות הדקדוקית (הנושאת את הצורות הארמיות) סביב ליבת
-        // המילה, בתוספת סיומות כשסומנו; וריאנטי השקילות הסופית ("סיומות
-        // ארמיות") נכנסים כליבות נפרדות ב-[`build_word_regex_vocalized`]
-        // (שינוי אות משמיט את עוגני הסימנים).
-        let suffix = if flags.gram_suffix {
-            optional_alts_group(SUFFIX_ALTS, true)
-        } else {
-            String::new()
-        };
-        let aramaic_branch = format!("{}{}{}", voc_gram_prefix_group(), core.pattern, suffix);
-        if !flags.expands_besides_aramaic() {
-            return aramaic_branch;
-        }
-        let base_branch = word_to_pattern_vocalized_base(core, flags);
-        if base_branch == aramaic_branch {
-            return aramaic_branch;
-        }
-        return format!("(?:{}|{})", aramaic_branch, base_branch);
-    }
-    word_to_pattern_vocalized_base(core, flags)
-}
-
-/// עץ ההחלטות המנוקד ללא ארמית — הגוף ההיסטורי של
-/// [`word_to_pattern_vocalized`].
-fn word_to_pattern_vocalized_base(core: &VocCore, flags: &WordFlags) -> String {
-    if core.base_len == 0 {
-        return String::new();
-    }
-    if flags.prefix && flags.suffix {
-        voc_partial(core)
-    } else if flags.gram_prefix && flags.gram_suffix {
-        format!(
-            "{}{}{}",
-            voc_prefix_group(),
-            core.pattern,
-            optional_alts_group(FULL_SUFFIX_ALTS, true)
-        )
-    } else if flags.prefix {
-        voc_user_prefix(core)
-    } else if flags.suffix {
-        voc_user_suffix(core)
-    } else if flags.gram_prefix {
-        format!("{}{}", voc_gram_prefix_group(), core.pattern)
-    } else if flags.gram_suffix {
-        format!("{}{}", core.pattern, optional_alts_group(SUFFIX_ALTS, true))
-    } else if flags.partial {
-        voc_partial(core)
-    } else {
-        core.pattern.clone()
-    }
+/// Vocalized counterpart of [`word_to_pattern`] for one root form: `text`
+/// keeps the marks of `required`'s classes required, every other mark free
+/// (pass `VocalizedFlags::default()` for a variant whose letters differ from
+/// what was typed). Spelling variants arrive as their own root forms (see
+/// [`build_word_regex_vocalized`]).
+fn word_to_pattern_vocalized(text: &str, required: &VocalizedFlags, flags: &WordFlags) -> String {
+    alternation(render_affix_arms(affix_arms(text, flags, true), |core| {
+        vocalized_token_pattern(core, required)
+    }))
 }
 
 /// Vocalized counterpart of [`build_word_regex`]: assembles the branch list
@@ -1902,20 +2799,19 @@ fn build_word_regex_vocalized(
     let mut branches: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut full = false;
-    let push_core = |branches: &mut Vec<String>, seen: &mut HashSet<String>, core: VocCore| {
-        let pattern = word_to_pattern_vocalized(&core, flags);
+    let free = VocalizedFlags::default();
+    let push_core = |branches: &mut Vec<String>,
+                     seen: &mut HashSet<String>,
+                     text: &str,
+                     required: &VocalizedFlags| {
+        let pattern = word_to_pattern_vocalized(text, required, flags);
         push_unique(branches, seen, pattern);
         branches.len() >= max
     };
 
     // Pass 0 — exact candidates, typed marks required.
     'exact: for candidate in &candidates {
-        let base = strip_attached_marks(candidate);
-        let core = VocCore {
-            pattern: vocalized_token_pattern(candidate, voc),
-            base_len: base.chars().count(),
-        };
-        if push_core(&mut branches, &mut seen, core) {
+        if push_core(&mut branches, &mut seen, candidate, voc) {
             full = true;
             break 'exact;
         }
@@ -1927,11 +2823,7 @@ fn build_word_regex_vocalized(
         'aramaic: for candidate in &candidates {
             let base = strip_attached_marks(candidate);
             if let Some(variant) = aramaic_final_swap(&base) {
-                let core = VocCore {
-                    base_len: variant.chars().count(),
-                    pattern: vocalized_free_pattern(&variant),
-                };
-                if push_core(&mut branches, &mut seen, core) {
+                if push_core(&mut branches, &mut seen, &variant, &free) {
                     full = true;
                     break 'aramaic;
                 }
@@ -1946,11 +2838,7 @@ fn build_word_regex_vocalized(
                 if variant == base {
                     continue;
                 }
-                let core = VocCore {
-                    base_len: variant.chars().count(),
-                    pattern: vocalized_free_pattern(&variant),
-                };
-                if push_core(&mut branches, &mut seen, core) {
+                if push_core(&mut branches, &mut seen, &variant, &free) {
                     full = true;
                     break 'spelling;
                 }
@@ -1965,52 +2853,20 @@ fn build_word_regex_vocalized(
                 if variant == base {
                     continue;
                 }
-                let core = VocCore {
-                    base_len: variant.chars().count(),
-                    pattern: vocalized_free_pattern(&variant),
-                };
-                if push_core(&mut branches, &mut seen, core) {
+                if push_core(&mut branches, &mut seen, &variant, &free) {
                     break 'typo;
                 }
             }
         }
     }
 
-    // Char budget (phrase path): identical policy to `build_word_regex`.
-    let mut kept: Vec<String> = Vec::new();
-    let mut total = 0usize;
-    for b in branches {
-        if b.trim().is_empty() {
-            continue;
-        }
-        let len = b.chars().count();
-        if let Some(max_chars) = budget.max_pattern_chars {
-            if !kept.is_empty() && total + len > max_chars {
-                break;
-            }
-        }
-        total += len;
-        kept.push(b);
-    }
-    if kept.is_empty() {
-        return fallback();
-    }
-    if let Some(max_chars) = budget.max_pattern_chars {
-        let joined_chars = kept.iter().map(|b| b.chars().count()).sum::<usize>()
-            + if kept.len() == 1 {
-                0
-            } else {
-                kept.len() - 1 + "(?:)".len()
-            };
-        if joined_chars > max_chars {
-            return fallback();
-        }
-    }
-    if kept.len() == 1 {
-        WordPattern::Literal(kept.into_iter().next().unwrap())
-    } else {
-        WordPattern::Alternation(kept)
-    }
+    let bases: Vec<String> = candidates.iter().map(|c| strip_attached_marks(c)).collect();
+    let edits = |kept: &[String]| {
+        typo_edit_branches(flags, &bases, max, kept, |root| {
+            Some(word_to_pattern_vocalized(root, &free, flags))
+        })
+    };
+    finish_word_pattern(branches, budget, edits, fallback)
 }
 
 /// Query-side normalisation for the vocalized field: folds presentation
@@ -2018,6 +2874,60 @@ fn build_word_regex_vocalized(
 /// [`normalize_for_index`].
 pub(crate) fn normalize_for_index_vocalized(text: &str) -> String {
     fold_presentation_forms(text).to_lowercase()
+}
+
+// ── Relevance tiers ────────────────────────────────────────────────────────
+
+/// How closely a matched index term reproduces what was typed, for ranking
+/// an advanced search by relevance: 0 the typed form (or an alternative
+/// word) itself, 1 that form inside a longer word (prefixes/suffixes, a final
+/// letter in its base form, ה→ת), 2 a כתיב מלא/חסר variant of it (ו/י and
+/// quotes aside, affixed or not), 3 anything else the options matched
+/// (typos, Aramaic final-letter swaps).
+pub(crate) fn match_tier(term: &str, roots: &[String]) -> u8 {
+    fn unquoted(s: &str) -> String {
+        s.chars().filter(|c| !matches!(c, '\'' | '"')).collect()
+    }
+    fn skeleton(s: &str) -> String {
+        s.chars()
+            .filter(|c| !matches!(c, '\'' | '"' | 'ו' | 'י'))
+            .map(|c| base_form_of_final(c).unwrap_or(c))
+            .collect()
+    }
+    let roots: Vec<String> = roots
+        .iter()
+        .map(|r| unquoted(r))
+        .filter(|r| !r.is_empty())
+        .collect();
+    let term = unquoted(term);
+    if roots.contains(&term) {
+        return 0;
+    }
+    // The suffixed forms of a root: final letter in its base form (מלכ־),
+    // final ה turned to ת/ות (תורת־, תורות).
+    let inside = |root: &str| {
+        let Some(last) = root.chars().last() else {
+            return false;
+        };
+        let head = &root[..root.len() - last.len_utf8()];
+        let stems: Vec<String> = match (base_form_of_final(last), last) {
+            (Some(base), _) => vec![format!("{head}{base}")],
+            (None, 'ה') => vec![format!("{head}ת"), format!("{head}ות")],
+            _ => Vec::new(),
+        };
+        term.contains(root) || stems.iter().any(|stem| term.contains(stem.as_str()))
+    };
+    if roots.iter().any(|r| inside(r)) {
+        return 1;
+    }
+    let term_skeleton = skeleton(&term);
+    if roots.iter().any(|r| {
+        let root = skeleton(r);
+        !root.is_empty() && term_skeleton.contains(&root)
+    }) {
+        return 2;
+    }
+    3
 }
 
 // ── Per-word regex assembly ────────────────────────────────────────────────
@@ -2059,6 +2969,7 @@ fn build_word_regex(
 
     let max = flags.max_variations(budget);
     let mut branches: Vec<String> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     // Branch order is a contract (see `single_regex_term_query`): collection
@@ -2070,14 +2981,17 @@ fn build_word_regex(
     // whose regenerated originals dedupe against pass 0 via `seen`.
     'passes: for pass in 0..=usize::from(flags.typo) {
         for candidate in &candidates {
-            let roots: Vec<String> = if pass == 0 {
+            let pass_roots: Vec<String> = if pass == 0 {
                 vec![candidate.clone()]
             } else {
                 generate_typo_variations(candidate, budget.typo_variations)
             };
-            for root in roots {
+            for root in pass_roots {
                 let pattern = word_to_pattern(&root, flags);
-                push_unique(&mut branches, &mut seen, pattern);
+                if seen.insert(pattern.clone()) {
+                    branches.push(pattern);
+                    roots.push(root);
+                }
                 if branches.len() >= max {
                     break 'passes;
                 }
@@ -2085,49 +2999,113 @@ fn build_word_regex(
         }
     }
 
-    // Apply the length budget when one exists (phrase path): keep branches
-    // while the cumulative character count stays under it (at least one
-    // branch is always kept so the term is never empty).
-    let mut kept: Vec<String> = Vec::new();
-    let mut total = 0usize;
-    for b in branches {
-        if b.trim().is_empty() {
+    // The full edits skip the roots a kept branch covers, and the spelling
+    // variants (a second edit).
+    let edit_flags = WordFlags {
+        spelling: false,
+        ..flags.clone()
+    };
+    let edits = |kept: &[String]| {
+        let covered: HashSet<&str> = roots
+            .iter()
+            .zip(&branches)
+            .filter(|(_, pattern)| kept.contains(pattern))
+            .map(|(root, _)| root.as_str())
+            .collect();
+        typo_edit_branches(flags, &candidates, max, kept, move |root| {
+            (!covered.contains(root)).then(|| word_to_pattern(root, &edit_flags))
+        })
+    };
+    finish_word_pattern(branches.clone(), budget, edits, || {
+        WordPattern::Literal(escape_regex(word))
+    })
+}
+
+/// Keep the highest-priority branches whose *joined* pattern fits, then the
+/// full typo `edits` within [`MAX_TYPO_EDIT_CHARS`] of their own, so they never
+/// displace a branch. Only an oversized first branch (or no usable branch)
+/// needs the literal fallback.
+fn finish_word_pattern<I: IntoIterator<Item = String>>(
+    branches: Vec<String>,
+    budget: &VariationBudget,
+    edits: impl FnOnce(&[String]) -> I,
+    fallback: impl FnOnce() -> WordPattern,
+) -> WordPattern {
+    let mut kept = Vec::new();
+    keep_joined(&mut kept, branches, budget.max_pattern_chars);
+    if !kept.is_empty() {
+        let edits = edits(&kept);
+        let edit_chars = budget.max_pattern_chars.map(|_| MAX_TYPO_EDIT_CHARS);
+        keep_joined(&mut kept, edits, edit_chars);
+    }
+    match kept.len() {
+        0 => fallback(),
+        1 => WordPattern::Literal(kept.pop().unwrap()),
+        _ => WordPattern::Alternation(kept),
+    }
+}
+
+/// Appends `branches` to `kept` while what they add to the joined pattern fits
+/// `max_chars`. Separators count as each branch is added, so plain and
+/// vocalized queries cannot lose every expansion to the final alternation.
+fn keep_joined(
+    kept: &mut Vec<String>,
+    branches: impl IntoIterator<Item = String>,
+    max_chars: Option<usize>,
+) {
+    let mut total = 0;
+    for branch in branches {
+        if branch.trim().is_empty() {
             continue;
         }
-        let len = b.chars().count();
-        if let Some(max_chars) = budget.max_pattern_chars {
-            if !kept.is_empty() && total + len > max_chars {
+        if let Some(max_chars) = max_chars {
+            // The second branch introduces `(?:`, `|` and `)`; each later
+            // branch adds just its separator. A lone branch has no wrapper.
+            let overhead = match kept.len() {
+                0 => 0,
+                1 => "(?:|)".len(),
+                _ => 1,
+            };
+            let joined_chars = total + budget_chars(&branch) + overhead;
+            if joined_chars > max_chars {
                 break;
             }
+            total = joined_chars;
         }
-        total += len;
-        kept.push(b);
+        kept.push(branch);
     }
+}
 
-    if kept.is_empty() {
-        return WordPattern::Literal(escape_regex(word));
-    }
-    // Final safety net (phrase path only): if the joined form — the one
-    // `RegexPhraseQuery` compiles as a single DFA — still exceeds the budget
-    // (a single oversized branch, or branch totals that pass but overflow
-    // once `(?:`/`)`/pipes are added), fall back to a plain literal (always
-    // compiles).
-    if let Some(max_chars) = budget.max_pattern_chars {
-        let joined_chars = kept.iter().map(|b| b.chars().count()).sum::<usize>()
-            + if kept.len() == 1 {
-                0
-            } else {
-                kept.len() - 1 + "(?:)".len()
-            };
-        if joined_chars > max_chars {
-            return WordPattern::Literal(escape_regex(word));
-        }
-    }
-    if kept.len() == 1 {
-        WordPattern::Literal(kept.into_iter().next().unwrap())
+/// Char budget of the full typo edits ([`generate_typo_edits`]) on the
+/// phrase path, on top of [`MAX_PATTERN_CHARS`]: the edits never take the
+/// place of a sampled typo variant or of any other branch.
+const MAX_TYPO_EDIT_CHARS: usize = 6_000;
+
+/// The patterns `pattern` renders for the full typo edits of `candidates`
+/// (none without typo tolerance), absent from `kept`, at most `max`;
+/// `pattern` returns `None` for a covered root. Rendering stays lazy too:
+/// [`keep_joined`] stops requesting patterns as soon as the char budget is full.
+fn typo_edit_branches<'a>(
+    flags: &WordFlags,
+    candidates: &'a [String],
+    max: usize,
+    kept: &[String],
+    mut pattern: impl FnMut(&str) -> Option<String> + 'a,
+) -> impl Iterator<Item = String> + 'a {
+    let enabled = flags.typo;
+    let mut seen: HashSet<String> = if enabled {
+        kept.iter().cloned().collect()
     } else {
-        WordPattern::Alternation(kept)
-    }
+        HashSet::new()
+    };
+    candidates
+        .iter()
+        .flat_map(|candidate| generate_typo_edits(candidate))
+        .filter_map(move |root| {
+            let pattern = pattern(&root)?;
+            seen.insert(pattern.clone()).then_some(pattern)
+        })
+        .take(if enabled { max } else { 0 })
 }
 
 // ── Input parsing helpers ──────────────────────────────────────────────────
@@ -2151,12 +3129,11 @@ pub(crate) fn word_flags_at(
 /// Resolves the allowed intermediate-word count for every adjacent word pair
 /// (index `i` → the gap between words `i` and `i+1`).
 ///
-/// When `custom_spacing` is empty, every gap gets the global `distance`.
-/// Otherwise the per-pair value (keyed `"i-(i+1)"`) wins; a missing or
-/// unparseable entry falls back to the maximum custom value, and negatives
-/// clamp to zero. This mirrors `display_highlight::spacing_for_gaps` (the
-/// historical Dart `_highlightSeparatorForIndex`) exactly, so the search
-/// admits precisely the occurrences an opened book would highlight.
+/// Each per-pair value (keyed `"i-(i+1)"`) overrides the global `distance`
+/// only for that pair. A missing or unparseable entry keeps `distance`, and
+/// negative overrides clamp to zero. `display_highlight::spacing_for_gaps`
+/// delegates here, so the search admits precisely the occurrences an opened
+/// book would highlight.
 pub(crate) fn resolve_gaps(
     custom_spacing: &HashMap<String, String>,
     distance: u32,
@@ -2173,17 +3150,28 @@ pub(crate) fn resolve_gaps(
             .ok()
             .map(|n| n.clamp(0, u32::MAX as i64) as u32)
     };
-    let max_custom = custom_spacing.values().filter_map(parse).max().unwrap_or(0);
-
     (0..gaps)
         .map(|i| {
             let key = format!("{}-{}", i, i + 1);
-            custom_spacing
-                .get(&key)
-                .and_then(parse)
-                .unwrap_or(max_custom)
+            custom_spacing.get(&key).and_then(parse).unwrap_or(distance)
         })
         .collect()
+}
+
+/// The proximity of an advanced query whose resolved per-pair allowances are
+/// `gaps`. `any_order` holds only without `custom_spacing`, whose per-pair
+/// keys presume an order; the search and both highlight builders share this.
+pub(crate) fn resolve_proximity(
+    gaps: Vec<u32>,
+    distance: u32,
+    custom_spacing: &HashMap<String, String>,
+    any_order: bool,
+) -> Proximity {
+    if any_order && custom_spacing.is_empty() {
+        Proximity::any_order(gaps.len() + 1, distance)
+    } else {
+        Proximity::Ordered(gaps)
+    }
 }
 
 // ── Public entry point ─────────────────────────────────────────────────────
@@ -2195,8 +3183,8 @@ pub(crate) fn resolve_gaps(
 /// # Parameters
 ///
 /// - `query` — raw user query string (may contain nikud, mixed case, etc.)
-/// - `distance` — default per-pair intermediate-word allowance when
-///   `custom_spacing` is empty
+/// - `distance` — default per-pair intermediate-word allowance for pairs
+///   without a valid `custom_spacing` override
 /// - `custom_spacing` — per-pair overrides keyed `"i-(i+1)"` → spacing value
 /// - `alternative_words` — extra synonyms per word position (0-indexed)
 /// - `search_options` — per-word option checkboxes from the UI, keyed
@@ -2348,13 +3336,20 @@ fn prepare_advanced_query_impl(
         } else {
             Vec::new()
         };
+    // Only words long enough for the full edit distance take the automaton;
+    // shorter ones keep the literal (length-limited) variants.
+    let typo_literal = typo_tokens.iter().any(|t| !takes_typo_edits(t));
+    let typo_tokens: Vec<String> = typo_tokens
+        .into_iter()
+        .filter(|t| takes_typo_edits(t))
+        .collect();
 
     let regex_terms: Vec<WordPattern> = words
         .iter()
         .enumerate()
         .map(|(i, word)| {
             let mut flags = word_flags_at(&words, i, search_options);
-            if !typo_tokens.is_empty() {
+            if !typo_tokens.is_empty() && !typo_literal {
                 // The Levenshtein automaton supplies the typo coverage; the
                 // branches keep only the exact candidate forms.
                 flags.typo = false;
@@ -2399,9 +3394,10 @@ fn prepare_advanced_query_impl(
 ///   values. A single word combining typo with a morphological/partial
 ///   option uses the (much higher) morphological ceilings — its relaxed
 ///   branch set legitimately matches many terms.
-/// - **Phrase** (`RegexPhraseQuery`): tantivy enforces the ceiling itself,
-///   cumulatively across positions, and overflow is an error — one flat
-///   ceiling at half the tantivy default (see [`PHRASE_MAX_EXPANSIONS`]).
+/// - **Phrase**: one flat ceiling (see [`PHRASE_MAX_EXPANSIONS`]) that the
+///   engine's phrase builder uses as the switch between the exact
+///   `RegexPhraseQuery` engine and the term-list degrade path — overflow
+///   selects the degrade path instead of erroring.
 fn compute_max_expansions(
     words: &[String],
     search_options: &HashMap<String, HashMap<String, bool>>,
@@ -2522,6 +3518,20 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_keeps_the_second_of_paired_readings() {
+        assert_eq!(sanitize_query("הארץ (הוצא) [היצא] אתך"), "הארץ היצא אתך");
+        assert_eq!(sanitize_query("(לא) [אפילו] בשביל"), "אפילו בשביל");
+        assert_eq!(sanitize_query("כי [אם] עונותיכם"), "כי אם עונותיכם");
+        assert_eq!(sanitize_query("הארץ(הוצא) [היצא] אתך"), "הארץ היצא אתך");
+        assert_eq!(sanitize_query("אמר(ת) [רבא] משום"), "אמר רבא משום");
+        assert_eq!(sanitize_query("בלק (לך) [לכה־]נא"), "בלק לכה נא");
+        assert_eq!(sanitize_query("(א)[ב](ג)[ד]"), "ב ד");
+        // More than one token in either reading is not a synonymous pair.
+        assert_eq!(sanitize_query("(א־ב) [ג]"), "א ב ג");
+        assert_eq!(sanitize_query("(א) [ב,ג]"), "א ב ג");
+    }
+
+    #[test]
     fn sanitize_folds_typographic_quotes() {
         // הצורות הטיפוגרפיות (Word/OCR) מתקפלות ל-ASCII — שתי צורות הכיוון
         // משמשות לסירוגין ברינדור RTL, לכן כל הארבע מקופלות.
@@ -2596,6 +3606,189 @@ mod tests {
     }
 
     #[test]
+    fn unterminated_markup_keeps_source_ranges_and_later_space_entities() {
+        for (source, expected) in [
+            ("א<<&foo&bar", "א<<&foo&bar"),
+            ("&foo&nbsp;&bar&thinsp;&tail", "&foo &bar &tail"),
+            ("<&foo&nbsp;<<&tail", "<&foo <<&tail"),
+            ("&;&nbsp;&;&ensp;", "&; &; "),
+            ("<b>א</b><<&foo&nbsp;&tail", "א<<&foo &tail"),
+        ] {
+            let mut output = String::new();
+            let mut previous_end = 0;
+            for_each_html_stripped_piece_at(source, |range, piece| {
+                assert!(range.start >= previous_end);
+                let original = &source[range.clone()];
+                assert!(original == piece || (piece == " " && original.starts_with('&')));
+                previous_end = range.end;
+                output.push_str(piece);
+            });
+            assert_eq!(output, expected, "{source:?}");
+            assert_eq!(output, strip_html_for_indexing_reference(source));
+        }
+    }
+
+    #[test]
+    fn html_suffix_searches_match_reference_for_exhaustive_markup_fragments() {
+        // Include the whole whitespace entity as one fragment: a generic '&'
+        // search skips its semicolon, but the later entity must still be emitted.
+        let fragments = ["<", ">", "&", ";", "x", "א", "&nbsp;"];
+        for length in 0..=5u32 {
+            for mut ordinal in 0..fragments.len().pow(length) {
+                let mut source = String::new();
+                for _ in 0..length {
+                    source.push_str(fragments[ordinal % fragments.len()]);
+                    ordinal /= fragments.len();
+                }
+                assert_eq!(
+                    strip_html_for_indexing(&source),
+                    strip_html_for_indexing_reference(&source),
+                    "{source:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_unterminated_markup_is_preserved() {
+        for marker in ["<", "&"] {
+            let source = marker.repeat(262_144);
+            assert_eq!(strip_html_for_indexing(&source), source);
+        }
+        let source = "&&nbsp;".repeat(32_768);
+        assert_eq!(strip_html_for_indexing(&source), "& ".repeat(32_768));
+    }
+
+    #[test]
+    fn strip_html_script_tags_are_word_boundaries() {
+        for (html, stripped) in [
+            ("תורה<sup>30</sup> המשך", "תורה 30  המשך"),
+            ("תורה<sub>30</sub> המשך", "תורה 30  המשך"),
+            ("תורה<sup>א</sup> מסוף", "תורה א  מסוף"),
+            ("תורה.<sup>30</sup>", "תורה. 30 "),
+            ("תורה&nbsp;<sup>30</sup>&nbsp;המשך", "תורה  30  המשך"),
+            ("תורה<sup class=\"x\">30</sup>המשך", "תורה 30 המשך"),
+            ("תורה<SUP>30</SUP>המשך", "תורה 30 המשך"),
+            ("תורה<b><sup>30</sup></b>המשך", "תורה 30 המשך"),
+            ("תורה<sup>30המשך", "תורה 30המשך"),
+            ("תּוֹרָה<sup>30</sup>הֶמְשֵׁךְ", "תּוֹרָה 30 הֶמְשֵׁךְ"),
+            ("תחלה<sup>31</sup>א", "תחלה 31 א"),
+            (
+                "גוף<sup class=\"footnote-marker\">א</sup><i class=\"footnote\">הרי זה</i>",
+                "גוף א הרי זה",
+            ),
+            // A name that only starts with sup/sub is an inline tag.
+            ("א<supx>ב", "אב"),
+            ("מי<b>לה</b>", "מילה"),
+            // A hanging letter inside a word stays part of it.
+            ("מְ<sup>נַ</sup>שֶּׁה", "מְנַשֶּׁה"),
+            ("מ<b><sup>נ</sup></b>שה", "מנשה"),
+            ("מ<sup>נ</sup><b>שה</b>", "מנשה"),
+            ("מ<b>נ</b>שה", "מנשה"),
+            ("מ<sup><b>נ</b></sup>שה", "מנשה"),
+            ("מ<b><sub><i>נַ</i></sub></b>שה", "מנַשה"),
+            ("מ<b><sup>שַׁ</sup></b>ה", "משַׁה"),
+            ("מ<b><sup>נ</sub></b>שה", "מ נ שה"),
+            ("מ<b><sup>נש</sup></b>ה", "מ נש ה"),
+            ("מ<b><sup>נ </sup></b>שה", "מ נ  שה"),
+            ("מ<b> <sup>נ</sup></b>שה", "מ  נ שה"),
+            ("מ<sup><b>נ<br></b></sup>שה", "מ נ  שה"),
+            ("מ<br><sup>נ</sup>שה", "מ  נ שה"),
+            ("מ<sup>נ</sup><br>שה", "מ נ  שה"),
+            ("מ<b><sup class=\"footnote-marker\">נ</sup></b>שה", "מ נ שה"),
+            (
+                "מ<b><SUP CLASS='x Footnote-Marker'><i>נ</i></SUP></b>שה",
+                "מ נ שה",
+            ),
+            ("מִיָּ֑<sup>עַ</sup>ר", "מִיָּ֑עַר"),
+            ("ו<sup>ג</sup>וש", "וגוש"),
+            ("ו<SUB>ג</SUB>וש", "וגוש"),
+            ("ו<sup>ג</sub>וש", "ו ג וש"),
+            ("ו<sup>גד</sup>וש", "ו גד וש"),
+            ("ו <sup>ג</sup>וש", "ו  ג וש"),
+            ("ו<sup>ג</sup> וש", "ו ג  וש"),
+            // A footnote marker always separates.
+            (
+                "גוף<sup class=\"footnote-marker\">א</sup>המשך",
+                "גוף א המשך",
+            ),
+            (
+                "גוף<SUP CLASS=\"x Footnote-Marker\">א</SUP>המשך",
+                "גוף א המשך",
+            ),
+            ("גוף<sup class=\"footnote-markers\">א</sup>המשך", "גוףאהמשך"),
+            // Presentation forms count as the letters they fold to.
+            ("\u{FB2A}<sup>נ</sup>ה", "\u{FB2A}נה"),
+            ("מ<sup>\u{FB2A}</sup>ה", "מ\u{FB2A}ה"),
+            ("מ<sup>נ</sup>\u{FB31}", "מנ\u{FB31}"),
+            ("מ<sup>\u{FB4F}</sup>ה", "מ \u{FB4F} ה"),
+        ] {
+            assert_eq!(strip_html_for_indexing(html), stripped, "{html:?}");
+            assert_eq!(
+                strip_html_for_indexing_reference(html),
+                stripped,
+                "{html:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hanging_letter_context_ignores_zero_width_formatting_but_not_separators() {
+        let plain = |html: &str| {
+            normalize_text_for_indexing(html)
+                .chars()
+                .filter(|&c| !is_invisible_char(c) && !is_word_mark(c))
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let controls = [
+            '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+            '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{FEFF}', '\u{034F}', '\u{FB1E}',
+        ];
+        for c in controls {
+            for (html, expected) in [
+                (format!("מ{c}<sup>נ</sup>שה"), "מנשה"),
+                (format!("מ<sup>{c}נ</sup>שה"), "מנשה"),
+                (format!("מ<sup>נ{c}</sup>שה"), "מנשה"),
+                (format!("מ<sup>נ</sup>{c}שה"), "מנשה"),
+                (
+                    format!("מ{c}<b>{c}<SUB>{c}<i>{c}נ{c}ַ{c}</i>{c}</SUB>{c}</b>{c}שה"),
+                    "מנשה",
+                ),
+                (format!("מ{c}<sup>שַׁ{c}</sup>{c}ה"), "משה"),
+                (format!("מ{c}<sup>נ</sup>{c}ַשה"), "מנשה"),
+                (format!("מ{c}<sup>נ{c}ש</sup>ה"), "מ נש ה"),
+                (format!("מ{c} <sup>נ</sup>{c}שה"), "מ נ שה"),
+                (format!("מ{c}<sup>נ</sup> {c}שה"), "מ נ שה"),
+                (format!("מ{c}<br><sup>נ</sup>{c}שה"), "מ נ שה"),
+                (format!("מ{c}<sup>נ</sup>{c}<br>שה"), "מ נ שה"),
+                (format!("מ{c}<sup>נ{c}<br></sup>שה"), "מ נ שה"),
+                (
+                    format!("מ{c}<sup class='footnote-marker'>{c}נ</sup>{c}שה"),
+                    "מ נ שה",
+                ),
+                (format!("מ{c}<sup>נ</sub>{c}שה"), "מ נ שה"),
+                (format!("מ{c}<sup>נ</sup>{c}"), "מ נ"),
+                (format!("{c}ַ<sup>נ</sup>{c}שה"), "נ שה"),
+            ] {
+                assert_eq!(plain(&html), expected, "{html:?}");
+                assert_eq!(
+                    strip_html_for_indexing(&html),
+                    strip_html_for_indexing_reference(&html),
+                    "{html:?}"
+                );
+                assert_normalization_parity(&html);
+            }
+        }
+        // A general combining mark belongs to the preceding letter, including
+        // when a formatting boundary separates it from the base character.
+        assert_eq!(plain("מ\u{0307}<sup>נ\u{0307}</sup>\u{0307}שה"), "מנשה");
+    }
+
+    #[test]
     fn strip_attached_marks_keeps_separators() {
         assert_eq!(strip_attached_marks("שָׁלוֹם"), "שלום");
         assert_eq!(strip_attached_marks("בְּרֵאשִׁית"), "בראשית");
@@ -2604,6 +3797,92 @@ mod tests {
         assert_eq!(strip_attached_marks("א׀ב"), "א׀ב");
         assert_eq!(strip_attached_marks("ברא\u{05C3}"), "ברא\u{05C3}");
         assert_eq!(strip_attached_marks("שלום"), "שלום");
+    }
+
+    /// Random lines over markup, entities, marks and presentation forms: the one-pass
+    /// normalizations against the separate passes they replace.
+    #[test]
+    fn one_pass_normalization_matches_the_separate_passes() {
+        const PIECES: &[&str] = &[
+            "א",
+            "שלום",
+            " ",
+            "  ",
+            "\t",
+            "\u{00A0}",
+            "<",
+            ">",
+            "<b>",
+            "</b>",
+            "<br>",
+            "<BR/>",
+            "</p>",
+            "<h2 class=\"x\">",
+            "<figcaption>",
+            "<span>",
+            "<sup>",
+            "</sup>",
+            "<SUP class=\"footnote-marker\">",
+            "<sub>",
+            "</sub>",
+            "<sup>ב</sup>",
+            "מ<b><sup>נ</sup></b>שה",
+            "מ<sup><b>נַ</b></sup>שה",
+            "מ<br><sup>נ</sup>שה",
+            "מ<sup>נ</sub>שה",
+            "מ\u{200F}<sup>נ</sup>שה",
+            "מ<sup>\u{2067}<b>נ\u{034F}</b></sup>\u{2069}שה",
+            "<sup class=\"footnote-marker\">ב</sup>",
+            "ב\u{05B7}",
+            "&",
+            ";",
+            "&amp;",
+            "&nbsp;",
+            "&thinsp;",
+            "&ensp;",
+            "&emsp;",
+            "&nbsp",
+            "&;",
+            "&&",
+            "nbsp;",
+            "\u{05B8}",
+            "\u{0591}",
+            "\u{05BE}",
+            "\u{FB2A}",
+            "\u{FB1E}",
+            "\u{FB4F}",
+            "\u{200F}",
+            "\u{200E}",
+            "\u{2067}",
+            "\u{2069}",
+            "\u{034F}",
+            "\u{FEFF}",
+            "a",
+            "1",
+            "'",
+            "\"",
+            "/",
+            "=",
+            "(",
+            "[",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        for _ in 0..200_000 {
+            let len = 1 + next(20);
+            let line: String = (0..len).map(|_| PIECES[next(PIECES.len())]).collect();
+            assert_eq!(
+                strip_html_for_indexing(&line),
+                strip_html_for_indexing_reference(&line),
+                "{line:?}"
+            );
+            assert_normalization_parity(&line);
+        }
     }
 
     #[test]
@@ -2779,32 +4058,97 @@ mod tests {
     }
 
     #[test]
-    fn alt_groups_match_plain_constants() {
-        // חוזה ה-parity: הרינדור נטול-הסימנים של מערכי החלופות חייב להיות
-        // זהה בייטים לקבועי המחרוזת של המסלול הרגיל.
+    fn mark_combining_class_matches_unicode() {
+        use unicode_normalization_alignments::char::canonical_combining_class;
+        for cp in (0x0300u32..=0x036F).chain(0x0591..=0x05C7) {
+            let c = char::from_u32(cp).unwrap();
+            assert_eq!(
+                mark_combining_class(c),
+                canonical_combining_class(c),
+                "U+{cp:04X}"
+            );
+        }
+        assert_eq!(mark_combining_class('א'), 0);
+        assert_eq!(mark_combining_class('\u{05BE}'), 0);
+    }
+
+    #[test]
+    fn canonical_mark_order_sorts_runs_stably() {
         assert_eq!(
-            format!(
-                "{}{}{}",
-                optional_alts_group(GRAM_PREFIX_ALTS_A, false),
-                optional_alts_group(GRAM_PREFIX_ALTS_B, false),
-                optional_alts_group(HE_ALTS, false)
-            ),
-            GRAM_PREFIX_GROUP
+            canonical_mark_order("ב\u{05BC}\u{05B8}"),
+            "ב\u{05B8}\u{05BC}"
         );
         assert_eq!(
-            format!(
-                "{}{}{}",
-                optional_alts_group(PREFIX_ALTS_A, false),
-                optional_alts_group(GRAM_PREFIX_ALTS_B, false),
-                optional_alts_group(HE_ALTS, false)
-            ),
-            PREFIX_GROUP
+            canonical_mark_order("ש\u{05C1}\u{05BC}\u{05B8}"),
+            "ש\u{05B8}\u{05BC}\u{05C1}"
         );
-        assert_eq!(optional_alts_group(SUFFIX_ALTS, false), SUFFIX_PATTERN);
+        // Same-class accents (230) keep their order; the dagesh moves before both.
         assert_eq!(
-            optional_alts_group(FULL_SUFFIX_ALTS, false),
-            FULL_SUFFIX_PATTERN
+            canonical_mark_order("ב\u{0599}\u{0592}\u{05BC}"),
+            "ב\u{05BC}\u{0599}\u{0592}"
         );
+        // CGJ is dropped, and the marks around it sort as one run.
+        assert_eq!(
+            canonical_mark_order("ב\u{05BC}\u{034F}\u{05B8}"),
+            "ב\u{05B8}\u{05BC}"
+        );
+        assert_eq!(
+            canonical_mark_order("ל\u{05B7}\u{0594}\u{034F}\u{05B4}ם"),
+            "ל\u{05B4}\u{05B7}\u{0594}ם"
+        );
+        assert_eq!(
+            canonical_mark_order("ס\u{0307}\u{0323}"),
+            "ס\u{0323}\u{0307}"
+        );
+        // Each run sorts on its own.
+        assert_eq!(
+            canonical_mark_order("ב\u{05BC}\u{05B8}ר\u{05B8}ש\u{05C1}\u{05B4}"),
+            "ב\u{05B8}\u{05BC}ר\u{05B8}ש\u{05B4}\u{05C1}"
+        );
+        for sorted in ["", "ברא", "ב\u{05B8}\u{05BC}רָא"] {
+            assert!(matches!(canonical_mark_order(sorted), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn vocalized_token_pattern_is_mark_order_insensitive() {
+        for voc in [
+            VocalizedFlags::new(true, false),
+            VocalizedFlags::new(true, true),
+        ] {
+            let canonical = vocalized_token_pattern("ב\u{05B8}\u{05BC}\u{05A3}רָא", &voc);
+            for typed in ["ב\u{05BC}\u{05B8}\u{05A3}רָא", "ב\u{05A3}\u{05BC}\u{05B8}רָא"] {
+                assert_eq!(vocalized_token_pattern(typed, &voc), canonical, "{voc:?}");
+            }
+            assert!(accepts(&canonical, "ב\u{05B8}\u{05BC}\u{05A3}רָא"));
+        }
+    }
+
+    fn gram_group() -> String {
+        prefix_group(GRAM_PREFIX_ALTS_A, false)
+    }
+
+    fn aramaic_group() -> String {
+        prefix_group(ARAMAIC_PREFIX_ALTS_A, false)
+    }
+
+    fn suffix_group() -> String {
+        optional_alts_group(GRAM_SUFFIX_ALTS, false)
+    }
+
+    /// Whether `pattern` accepts the whole term.
+    fn accepts(pattern: &str, term: &str) -> bool {
+        use tantivy_fst::Automaton;
+        let dfa = crate::term_automaton::compile_pattern(pattern).unwrap();
+        let mut state = dfa.start();
+        for &b in term.as_bytes() {
+            state = dfa.accept(&state, b);
+        }
+        dfa.is_match(&state)
+    }
+
+    fn word_accepts(word: &str, flags: &WordFlags, term: &str) -> bool {
+        accepts(&word_to_pattern(word, flags), term)
     }
 
     #[test]
@@ -2833,9 +4177,9 @@ mod tests {
     #[test]
     fn prepare_vocalized_single_typo_word_yields_stripped_typo_token() {
         let voc = VocalizedFlags::new(true, false);
-        let options = make_options(&[("בָּרָא_0", &[(OPT_TYPO, true)])]);
+        let options = make_options(&[("בְּרָכָה_0", &[(OPT_TYPO, true)])]);
         let q = prepare_advanced_query_vocalized(
-            "בָּרָא",
+            "בְּרָכָה",
             0,
             &HashMap::new(),
             &HashMap::new(),
@@ -2843,7 +4187,7 @@ mod tests {
             &voc,
         );
         // הטוקן לסריקת ה-Levenshtein חוזר נטול סימנים (נסרק מול המילון הרגיל).
-        assert_eq!(q.typo_tokens, vec!["ברא".to_string()]);
+        assert_eq!(q.typo_tokens, vec!["ברכה".to_string()]);
         // וה-branch המדויק עדיין דורש את הסימנים שהוקלדו.
         assert!(q.regex_terms[0].joined().contains('\u{05B8}'));
     }
@@ -3179,14 +4523,14 @@ mod tests {
 
     #[test]
     fn spelling_variations_original_first_then_single_edits() {
-        let v = generate_spelling_variations("בוא", 100);
+        let v = generate_spelling_variations("שלום", 100);
         // המקורית תמיד ראשונה, ההשמטה לפני ההוספות.
-        assert_eq!(v[0], "בוא");
-        assert_eq!(v[1], "בא");
+        assert_eq!(v[0], "שלום");
+        assert_eq!(v[1], "שלם");
         // הוספות פנימיות (חסר→מלא) קיימות.
-        assert!(v.contains(&"בווא".to_string()));
+        assert!(v.contains(&"שלוום".to_string()));
         // limit==1 משאיר רק את המקורית — המנייה נעצרת מוקדם.
-        assert_eq!(generate_spelling_variations("בוא", 1), vec!["בוא"]);
+        assert_eq!(generate_spelling_variations("שלום", 1), vec!["שלום"]);
     }
 
     #[test]
@@ -3220,6 +4564,37 @@ mod tests {
     }
 
     #[test]
+    fn spelling_variations_never_make_another_word() {
+        let has = |word: &str, variant: &str| {
+            generate_spelling_variations(word, 1000).contains(&variant.to_string())
+        };
+        // מילה בת שלוש אותיות — בלי השמטות, ומהוספות רק ו אחרי האות הראשונה
+        // (כהן→כוהן, קדש→קודש).
+        for v in ["שבות", "שבית"] {
+            assert!(!has("שבת", v), "{v}");
+        }
+        assert!(has("שבת", "שובת"));
+        assert!(has("כהן", "כוהן"));
+        assert!(has("קדש", "קודש"));
+        for v in ["כיהן", "כהון", "כוהון", "כויהן"] {
+            assert!(!has("כהן", v), "{v}");
+        }
+        // ארבע אותיות ומעלה — כמו קודם: שלום לא מוצא שולים.
+        assert!(!has("שלום", "שולים"));
+        assert!(!has("שור", "שר"));
+        // י/ו שלפני ה סופית עיצורית.
+        assert!(!has("מצוה", "מצה"));
+        assert!(!has("שתיה", "שתה"));
+        assert!(has("מצוה", "מצווה"));
+        // השמטה והוספה של אותה אות.
+        assert!(!has("קודש", "קדוש"));
+        assert!(has("קודש", "קדש"));
+        assert!(has("קדש", "קדש"));
+        assert!(has("תפלה", "תפילה"));
+        assert!(has("תפילה", "תפלה"));
+    }
+
+    #[test]
     fn spelling_variations_cap_edits_per_letter() {
         // מילה עם הרבה מרווחים: אף וריאנט לא צובר יותר מ-3 עריכות של אותה
         // אות. נספרות ההוספות בלבד (אין במילה י/ו להשמטה).
@@ -3242,6 +4617,207 @@ mod tests {
         assert!(v.contains(&"בע".to_string()));
         assert!(v.contains(&"בה".to_string()));
         assert!(v.contains(&"אב".to_string()));
+    }
+
+    #[test]
+    fn phrase_typo_with_affixes_and_spelling_keeps_every_edit() {
+        // The sampled variants' spelling × affix forms fill the phrase char
+        // budget; the full edits still fit in their own.
+        let flags = WordFlags {
+            typo: true,
+            gram_prefix: true,
+            gram_suffix: true,
+            spelling: true,
+            ..Default::default()
+        };
+        for (word, terms) in [
+            (
+                "ברכה",
+                &["ברקה", "וברקה", "ברקתו", "ברגה", "רבכה", "ברכ"][..],
+            ),
+            ("רמב\"ם", &["רמו\"ם", "מרב\"ם", "והרמ\"ם"][..]),
+            ("שבתותיהם", &["שתותיהם", "בשתותיהם", "שבתותיכם"][..]),
+        ] {
+            let pattern = build_word_regex(word, &flags, &[], &PHRASE_BUDGET).joined();
+            assert!(
+                budget_chars(&pattern) <= MAX_PATTERN_CHARS + MAX_TYPO_EDIT_CHARS,
+                "{word}"
+            );
+            let re = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+            for term in terms {
+                assert!(re.is_match(term), "{word} ↛ {term}");
+            }
+        }
+    }
+
+    #[test]
+    fn typo_edits_change_or_add_any_letter() {
+        // ל→ב is no common confusion, yet ללבות is one edit from לבבות (#3673).
+        let flags = WordFlags {
+            typo: true,
+            ..Default::default()
+        };
+        let pattern = build_word_regex("ללבות", &flags, &[], &PHRASE_BUDGET).joined();
+        let re = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+        for term in ["ללבות", "לבבות", "לבות", "לללבות", "ללבתו", "ללבותי"]
+        {
+            assert!(re.is_match(term), "{term}");
+        }
+        for term in ["לבבבות", "לבבו", "ללב"] {
+            assert!(!re.is_match(term), "{term}");
+        }
+    }
+
+    #[test]
+    fn typo_edit_iterator_keeps_graphemes_and_priority() {
+        let edits: Vec<String> = generate_typo_edits("אָבגד").collect();
+        assert_eq!(edits.len(), 16);
+        assert_eq!(edits[0], format!("{}בגד", typo_substitute("אָ")));
+        assert_eq!(edits[4], format!("{TYPO_ANY_LETTER}אָבגד"));
+        assert_eq!(edits[5], format!("אָבגד{TYPO_ANY_LETTER}"));
+        assert_eq!(edits[9], "באָגד");
+        assert_eq!(edits[12], "בגד");
+        // Equal adjacent graphemes do not transpose; identical deletions dedupe.
+        assert_eq!(generate_typo_edits("ממממ").count(), 10);
+    }
+
+    #[test]
+    fn phrase_typo_char_budget_stops_rendering_extra_edits() {
+        let word = "מ".repeat(4_096);
+        let candidates = [word.clone()];
+        let flags = WordFlags {
+            typo: true,
+            prefix: true,
+            ..Default::default()
+        };
+        let rendered = std::cell::Cell::new(0);
+        let pattern = finish_word_pattern(
+            vec![word],
+            &PHRASE_BUDGET,
+            |kept| {
+                typo_edit_branches(&flags, &candidates, MAX_TYPO_VARIATIONS, kept, |root| {
+                    rendered.set(rendered.get() + 1);
+                    Some(word_to_pattern(root, &flags))
+                })
+            },
+            || panic!("the exact branch fits"),
+        );
+        // One edit fits the extra 6K budget; the next ends generation. Do not
+        // render 64 branches or materialize every edit of this long token.
+        assert_eq!(pattern.branches().len(), 2);
+        assert_eq!(rendered.get(), 2);
+    }
+
+    #[test]
+    fn typo_substitution_never_keeps_the_letter() {
+        // A substitution matching its own letter would drop the typed marks.
+        let flags = WordFlags {
+            typo: true,
+            ..Default::default()
+        };
+        let voc = VocalizedFlags::new(true, false);
+        let pattern =
+            build_word_regex_vocalized("בָּרכה", &flags, &[], &voc, &PHRASE_BUDGET).joined();
+        let re = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+        for term in ["בָּרכה", "בְּרקה", "בְּרגה", "בְּרכ", "בְּרכהו"]
+        {
+            assert!(re.is_match(term), "{term}");
+        }
+        for term in ["בְּרכה", "ברכה", "בְּרגגה"] {
+            assert!(!re.is_match(term), "{term}");
+        }
+        for (i, letter) in typo_letters().enumerate() {
+            let class = typo_wildcard_class(typo_substitute(&letter.to_string())).unwrap();
+            let re = regex::Regex::new(&format!("^{class}$")).unwrap();
+            assert!(!re.is_match(&letter.to_string()), "{letter}");
+            assert_eq!(
+                typo_letters()
+                    .filter(|l| re.is_match(&l.to_string()))
+                    .count(),
+                29,
+                "{i}"
+            );
+            assert!(!re.is_match("\"") && !re.is_match("'"));
+        }
+        assert_eq!(typo_substitute("\""), TYPO_ANY_LETTER);
+        let any = typo_wildcard_class(TYPO_ANY_LETTER).unwrap();
+        let re = regex::Regex::new(&format!("^{any}$")).unwrap();
+        assert!(re.is_match("א") && !re.is_match("\"") && !re.is_match("'"));
+        // Nor does an inserted quote: with the quotes ignored, רמב"ם is רמבם unchanged.
+        let flags = WordFlags {
+            typo: true,
+            ignore_quotes: true,
+            ..Default::default()
+        };
+        let pattern =
+            build_word_regex_vocalized("רַמְבַּ\"ם", &flags, &[], &voc, &PHRASE_BUDGET).joined();
+        let re = regex::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+        assert!(re.is_match("רַמְבַּם") && re.is_match("רִמְבִּים"));
+        assert!(!re.is_match("רִמִבִ\"םִ") && !re.is_match("רִמְבִּם"));
+    }
+
+    #[test]
+    fn match_tiers_order_exact_affix_spelling_typo() {
+        let roots = vec!["תורה".to_string(), "ספר".to_string()];
+        for (term, tier) in [
+            ("תורה", 0),
+            ("ספר", 0),
+            ("ובתורה", 1),
+            ("תורתו", 1),
+            ("תורות", 1),
+            ("ספרים", 1),
+            ("תוריה", 2),
+            ("ובתוריה", 2),
+            ("סופר", 2),
+            ("תודה", 3),
+            ("ספט", 3),
+        ] {
+            assert_eq!(match_tier(term, &roots), tier, "{term}");
+        }
+        let roots = vec!["רמב\"ם".to_string(), "מלך".to_string()];
+        assert_eq!(match_tier("רמבם", &roots), 0);
+        assert_eq!(match_tier("להרמב\"ם", &roots), 1);
+        assert_eq!(match_tier("מלכים", &roots), 1);
+    }
+
+    #[test]
+    fn typo_tolerance_scales_with_word_length() {
+        // עד שתי אותיות — אין טעות; שלוש — רק חילופי אותיות מטבלת הבלבול;
+        // מארבע — מרחק עריכה 1 מלא.
+        assert_eq!(generate_typo_variations("אב", 100), vec!["אב"]);
+        let three = generate_typo_variations("שבת", 100);
+        for v in ["שבת", "סבת", "שות", "שבט"] {
+            assert!(three.contains(&v.to_string()), "{v}");
+        }
+        for v in ["שב", "שבתי", "בשת", "ששבת"] {
+            assert!(!three.contains(&v.to_string()), "{v}");
+        }
+        let four = generate_typo_variations("ברכה", 500);
+        for v in ["ברכ", "רבכה", "בברכה", "ברקה"] {
+            assert!(four.contains(&v.to_string()), "{v}");
+        }
+        // The full edits: any letter but כ in its place, any letter before it.
+        assert!(generate_typo_edits("שבת").next().is_none());
+        let edits: Vec<String> = generate_typo_edits("ברכה").collect();
+        let other_kaf = typo_substitute("כ");
+        for v in [format!("בר{other_kaf}ה"), format!("{TYPO_ANY_LETTER}ברכה")] {
+            assert!(edits.contains(&v), "{v}");
+        }
+        // מרחק העריכה במנוע (אוטומט לבנשטיין) רק למילה של ארבע אותיות לפחות;
+        // מילה קצרה נשארת עם הווריאנטים המוגבלים.
+        let typo = |w: &str| make_options(&[(&format!("{w}_0"), &[(OPT_TYPO, true)])]);
+        let q = prepare_advanced_query("אב", 0, &HashMap::new(), &HashMap::new(), &typo("אב"));
+        assert!(q.typo_tokens.is_empty());
+        assert_eq!(joined_terms(&q), vec!["אב"]);
+        let q = prepare_advanced_query("שבת", 0, &HashMap::new(), &HashMap::new(), &typo("שבת"));
+        assert!(q.typo_tokens.is_empty());
+        assert!(q.regex_terms[0].branches().contains(&"שבט".to_string()));
+        let q =
+            prepare_advanced_query("ברכות", 0, &HashMap::new(), &HashMap::new(), &typo("ברכות"));
+        assert_eq!(q.typo_tokens, vec!["ברכות"]);
+        assert_eq!(joined_terms(&q), vec!["ברכות"]);
+        // גרשיים אינם נספרים כאותיות.
+        assert!(!takes_typo_edits("ר\"ת"));
     }
 
     #[test]
@@ -3288,27 +4864,211 @@ mod tests {
             ..Default::default()
         };
         let p = word_to_pattern("ספר", &flags);
-        assert_eq!(p, "(?:ו|מ|דא|א|כש|כ|ב|ש|ל|ה|ד)?(?:כ|ב|ש|ל|ה|ד)?(?:ה)?ספר");
+        assert_eq!(p, "(?:ו|מ|דא|כש|כ|ב|ש|ל|ה|ד)?(?:כש|כ|ב|ש|ל|ה|ד)?(?:ה)?ספר");
     }
 
     #[test]
-    fn full_morphology_uses_lean_prefix_group() {
-        // Cross-check: the full prefix+suffix morphology path deliberately uses
-        // the leaner PREFIX_GROUP (no דא/א/כש), as it always has.
+    fn full_morphology_composes_prefix_and_suffix_groups() {
+        // קידומות + סיומות דקדוקיות: אותה קבוצת קידומות כמו האפשרות לבדה,
+        // ואחריה קבוצת הסיומות.
         let flags = WordFlags {
             gram_prefix: true,
             gram_suffix: true,
             ..Default::default()
         };
-        let p = word_to_pattern("ספר", &flags);
-        assert!(
-            p.starts_with("(?:ו|מ|כ|ב|ש|ל|ה|ד)?(?:כ|ב|ש|ל|ה|ד)?(?:ה)?ספר"),
-            "{p}"
-        );
-        assert!(
-            !p.contains("דא"),
-            "full morphology must use the lean group: {p}"
-        );
+        let p = word_to_pattern("ברכות", &flags);
+        assert_eq!(p, format!("{}ברכות{}", gram_group(), suffix_group()));
+    }
+
+    #[test]
+    fn affix_windows_add_only_hebrew_letters_and_quotes() {
+        for flags in [
+            WordFlags {
+                prefix: true,
+                ..Default::default()
+            },
+            WordFlags {
+                suffix: true,
+                ..Default::default()
+            },
+            WordFlags {
+                partial: true,
+                ..Default::default()
+            },
+        ] {
+            let p = word_to_pattern("שבת", &flags);
+            assert!(accepts(&p, "בשבת") || accepts(&p, "שבתו"), "{p}");
+            for foreign in ["aשבת", "שבת1", "שבתx", "\u{0301}שבת", "a1שבת"] {
+                assert!(!accepts(&p, foreign), "{p} accepted {foreign:?}");
+            }
+            // מספר הערה צמוד לפני המילה (28שבת) — רק בחלון שלפני השורש.
+            assert_eq!(accepts(&p, "28שבת"), !flags.suffix, "{p}");
+        }
+        let partial = WordFlags {
+            partial: true,
+            ..Default::default()
+        };
+        assert!(word_accepts("רמב", &partial, "הרמב\"ם"));
+        assert!(word_accepts("שבת", &partial, "מחשבתו"));
+        assert!(word_accepts("ברכ", &partial, "448ברכות"));
+        let prefixes = WordFlags {
+            prefix: true,
+            ..Default::default()
+        };
+        assert!(word_accepts("אמר", &prefixes, "70ואמר"));
+        assert!(!word_accepts("אמר", &prefixes, "7a0אמר"));
+        // ספרות לא נוספות לקידומות הדקדוקיות.
+        let gram = WordFlags {
+            gram_prefix: true,
+            ..Default::default()
+        };
+        assert!(!word_accepts("שבת", &gram, "28שבת"));
+        // אותו כלל במסלול המנוקד: אות + ריצת סימנים, לא תו כלשהו.
+        let voc = word_to_pattern_vocalized("שבת", &VocalizedFlags::default(), &partial);
+        assert!(accepts(&voc, "בְּשַׁבָּת"));
+        assert!(accepts(&voc, "1שַׁבָּת"));
+        assert!(!accepts(&voc, "aשַׁבָּת"));
+    }
+
+    #[test]
+    fn grammatical_suffixes_need_a_root() {
+        let gram = WordFlags {
+            gram_suffix: true,
+            ..Default::default()
+        };
+        // שורש קצר משלוש אותיות אינו מקבל סיומות דקדוקיות, וגם לא ה→ת/ות.
+        for (word, term) in [("מה", "מות"), ("מה", "מתי"), ("זה", "זות"), ("אב", "אבות")]
+        {
+            assert!(!word_accepts(word, &gram, term), "{word} {term}");
+            assert!(word_accepts(word, &gram, word), "{word}");
+        }
+        // "ה" לבדה אינה הופכת לשורש ריק.
+        for term in ["ת", "בת", "ותו"] {
+            assert!(!word_accepts("ה", &gram, term), "{term}");
+        }
+        assert!(word_accepts("ה", &gram, "ה"));
+        assert!(word_accepts("תורה", &gram, "תורתו"));
+        assert!(word_accepts("מלך", &gram, "מלכים"));
+        // ראשי תיבות פטורים, כמו בקידומות.
+        assert!(word_accepts("ר'", &gram, "ר'ים"));
+    }
+
+    #[test]
+    fn grammatical_prefixes_need_a_root_and_skip_bare_alef() {
+        let gram = WordFlags {
+            gram_prefix: true,
+            ..Default::default()
+        };
+        // שורש קצר משתי אותיות אינו מקבל קידומות דקדוקיות.
+        assert!(!word_accepts("ית", &gram, "בית"));
+        assert!(word_accepts("ית", &gram, "ית"));
+        // ראשי תיבות פטורים: ור' / להרמב"ם.
+        assert!(word_accepts("ר'", &gram, "ור'"));
+        assert!(word_accepts("רמב\"ם", &gram, "להרמב\"ם"));
+        // א אינה קידומת; ד/דא/ש/כש כן.
+        assert!(!word_accepts("שבת", &gram, "אשבת"));
+        assert!(!word_accepts("אמר", &gram, "אאמר"));
+        for form in ["דאמר", "שאמר", "כשאמר", "ואמר"] {
+            assert!(word_accepts("אמר", &gram, form), "{form}");
+        }
+        // הקידומות הארמיות שומרות את א.
+        let aramaic = WordFlags {
+            aramaic_prefix: true,
+            ..Default::default()
+        };
+        assert!(word_accepts("שבתא", &aramaic, "אשבתא"));
+    }
+
+    #[test]
+    fn suffixes_follow_final_letters_and_final_he() {
+        let gs = WordFlags {
+            gram_suffix: true,
+            ..Default::default()
+        };
+        for (root, forms) in [
+            ("מלך", &["מלך", "מלכים", "מלכו", "מלכיהם", "מלכם"][..]),
+            ("ארץ", &["ארץ", "ארצות", "ארצו"]),
+            (
+                "תורה",
+                &["תורה", "תורות", "תורתו", "תורתי", "תורותיו", "תורתם"],
+            ),
+            ("מצוה", &["מצות", "מצוות", "מצותיו"]),
+        ] {
+            for form in forms {
+                assert!(word_accepts(root, &gs, form), "{root} → {form}");
+            }
+        }
+        for (root, form) in [
+            ("מלך", "מלךים"),
+            ("ארץ", "ארץות"),
+            ("תורה", "תורהו"),
+            ("תורה", "תורהה"),
+        ] {
+            assert!(!word_accepts(root, &gs, form), "{root} ↛ {form}");
+        }
+        // חלון סיומת: גם הוא אחרי האות הלא-סופית.
+        let window = WordFlags {
+            suffix: true,
+            ..Default::default()
+        };
+        assert!(word_accepts("מלך", &window, "מלכים"));
+        assert!(!word_accepts("מלך", &window, "מלךים"));
+        // אותו כלל במסלול המנוקד.
+        let voc = word_to_pattern_vocalized("מלך", &VocalizedFlags::default(), &gs);
+        assert!(accepts(&voc, "מְלָכִים"));
+    }
+
+    #[test]
+    fn grammatical_morphology_covers_verbs_and_stacked_prefixes() {
+        let both = WordFlags {
+            gram_prefix: true,
+            gram_suffix: true,
+            ..Default::default()
+        };
+        for form in ["אמרתי", "אמרת", "ואמרתם", "אמרתן", "אמרנו", "ואמרו"]
+        {
+            assert!(word_accepts("אמר", &both, form), "{form}");
+        }
+        // סיומות פועל רק לשורש בגודל פועל שאינו נגמר ב-ה/ת.
+        assert!(!word_accepts("ירושלים", &both, "ירושלימתי"));
+        assert!(!word_accepts("שבת", &both, "שבתתי"));
+        let gp = WordFlags {
+            gram_prefix: true,
+            ..Default::default()
+        };
+        for form in ["כשאמר", "וכשאמר", "ושכשאמר"] {
+            assert_eq!(word_accepts("אמר", &gp, form), form != "ושכשאמר", "{form}");
+        }
+    }
+
+    #[test]
+    fn prefix_and_suffix_options_compose() {
+        // קידומות (חלון) + סיומות דקדוקיות: אף צד לא נבלע.
+        let window_and_gram = WordFlags {
+            prefix: true,
+            gram_suffix: true,
+            ..Default::default()
+        };
+        assert!(word_accepts("שבת", &window_and_gram, "שבתות"));
+        assert!(word_accepts("שבת", &window_and_gram, "בשבתות"));
+        assert!(word_accepts("שבת", &window_and_gram, "ובשבת"));
+        // ולהפך: קידומות דקדוקיות + סיומות (חלון).
+        let gram_and_window = WordFlags {
+            gram_prefix: true,
+            suffix: true,
+            ..Default::default()
+        };
+        assert!(word_accepts("שבת", &gram_and_window, "בשבת"));
+        assert!(word_accepts("שבת", &gram_and_window, "בשבתא"));
+        assert!(word_accepts("שבת", &gram_and_window, "שבתות"));
+        // קידומות דקדוקיות + חלון קידומת: איחוד — גם קידומת של ארבע אותיות.
+        let both_prefixes = WordFlags {
+            prefix: true,
+            gram_prefix: true,
+            ..Default::default()
+        };
+        assert!(word_accepts("שבת", &both_prefixes, "כשבהשבת"));
+        assert!(word_accepts("שבת", &both_prefixes, "אבגשבת"));
     }
 
     #[test]
@@ -3339,14 +5099,15 @@ mod tests {
             ..Default::default()
         };
         let p = word_to_pattern("וו", &flags);
-        assert_eq!(p, "(?:.{0,3}וו.{0,3}|.{0,3}ווו.{0,3}|.{0,3}ויו.{0,3})");
+        let w = affix_window(3, false);
+        assert_eq!(p, format!("{NOTE_DIGITS}{w}וו{w}"));
         assert!(
-            !p.contains(".{0,3}.{0,3}"),
+            !p.contains(&format!("{w}{w}")),
             "empty variant widened to wildcard: {p}"
         );
         let q = word_to_pattern("''", &flags);
         assert!(
-            !q.contains(".{0,3}.{0,3}"),
+            !q.contains(&format!("{w}{w}")),
             "empty variant widened to wildcard: {q}"
         );
     }
@@ -3374,11 +5135,11 @@ mod tests {
         // סופית ניתנת להחלפה: שני ענפים, לכל וריאנט קבוצת הקידומות
         // הדקדוקית (שנושאת את הצורות הארמיות ד/כד/אד/מד).
         let p = word_to_pattern("מלכה", &flags);
-        assert_eq!(p, format!("(?:{g}מלכה|{g}מלכא)", g = GRAM_PREFIX_GROUP));
+        assert_eq!(p, format!("(?:{g}מלכה|{g}מלכא)", g = aramaic_group()));
         // בלי סופית כזו — ענף קידומות יחיד.
         assert_eq!(
             word_to_pattern("ספר", &flags),
-            format!("{}ספר", GRAM_PREFIX_GROUP)
+            format!("{}ספר", aramaic_group())
         );
     }
 
@@ -3391,7 +5152,7 @@ mod tests {
         // קידומות בלבד: אין וריאנט שקילות סופית — ענף קידומות יחיד.
         assert_eq!(
             word_to_pattern("מלכה", &flags),
-            format!("{}מלכה", GRAM_PREFIX_GROUP)
+            format!("{}מלכה", aramaic_group())
         );
     }
 
@@ -3416,7 +5177,7 @@ mod tests {
             ..Default::default()
         };
         let p = word_to_pattern("מלכה", &flags);
-        assert_eq!(p, format!("(?:{g}מלכה|{g}מלכא)", g = GRAM_PREFIX_GROUP));
+        assert_eq!(p, format!("(?:{g}מלכה|{g}מלכא)", g = gram_group()));
     }
 
     #[test]
@@ -3427,11 +5188,169 @@ mod tests {
             gram_suffix: true,
             ..Default::default()
         };
-        let p = word_to_pattern("מלכה", &flags);
         // הענף הארמי נושא גם את הסיומות — צורה עם קידומת ארמית וגם סיומת
-        // (ודמלכתא) לא נופלת בין הענפים.
-        assert!(p.contains(&format!("{}מלכה{}", GRAM_PREFIX_GROUP, SUFFIX_PATTERN)));
-        assert!(p.contains(&format!("{}מלכא{}", GRAM_PREFIX_GROUP, SUFFIX_PATTERN)));
+        // לא נופלת בין הענפים, בשני הווריאנטים.
+        for form in ["ודמלכה", "ודמלכא", "דמלכתו", "ודמלכאי"] {
+            assert!(word_accepts("מלכה", &flags, form), "{form}");
+        }
+    }
+
+    #[test]
+    fn aramaic_prefix_composes_with_the_other_options() {
+        let flags = WordFlags {
+            aramaic_prefix: true,
+            partial: true,
+            gram_suffix: true,
+            ..Default::default()
+        };
+        // קידומת ארמית (כולל א וגם בשורש קצר) עם חלון חלק-ממילה ועם סיומת דקדוקית.
+        for form in ["אשבתא", "דשבתות", "דשבתאי", "שבתותיהם"] {
+            assert!(word_accepts("שבת", &flags, form), "{form}");
+        }
+        assert!(word_accepts(
+            "אב",
+            &WordFlags {
+                aramaic_prefix: true,
+                gram_prefix: true,
+                ..Default::default()
+            },
+            "דאב"
+        ));
+        // קידומת ארמית על שורש קצר מתחברת לחלון הסיומות.
+        let short = WordFlags {
+            aramaic_prefix: true,
+            gram_prefix: true,
+            suffix: true,
+            ..Default::default()
+        };
+        assert!(word_accepts("אב", &short, "ואבות"));
+    }
+
+    /// otzaria#3673: קידומות ארמיות לא מוסיפות ענפים, כדי שתקציב התווים של הביטוי
+    /// לא ישמיט את וריאנטי שגיאות הכתיב.
+    #[test]
+    fn aramaic_prefix_keeps_the_phrase_branches_of_the_other_options() {
+        let regular = [
+            OPT_GRAM_PREFIX,
+            OPT_GRAM_SUFFIX,
+            OPT_SPELLING,
+            OPT_PARTIAL,
+            OPT_TYPO,
+        ];
+        for query in ["לבבות דקל", "ללבות דקל", "דקל ללבות"] {
+            let words = split_query_words(query);
+            let build = |extra: Option<&str>| {
+                let flags: Vec<(&str, bool)> = regular
+                    .iter()
+                    .chain(extra.iter())
+                    .map(|k| (*k, true))
+                    .collect();
+                let keys: Vec<String> = words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| format!("{w}_{i}"))
+                    .collect();
+                let pairs: Vec<(&str, &[(&str, bool)])> = keys
+                    .iter()
+                    .map(|k| (k.as_str(), flags.as_slice()))
+                    .collect();
+                prepare_advanced_query(
+                    query,
+                    0,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &make_options(&pairs),
+                )
+            };
+            let base = build(None);
+            let aramaic = build(Some(OPT_ARAMAIC_PREFIX));
+            for (b, a) in base.regex_terms.iter().zip(&aramaic.regex_terms) {
+                assert_eq!(a.branches().len(), b.branches().len(), "{query}");
+            }
+        }
+        let aramaic = |query: &str, word: usize| {
+            let key = format!("{}_{word}", split_query_words(query)[word]);
+            let flags: Vec<(&str, bool)> = regular
+                .iter()
+                .chain([&OPT_ARAMAIC_PREFIX])
+                .map(|k| (*k, true))
+                .collect();
+            let q = prepare_advanced_query(
+                query,
+                0,
+                &HashMap::new(),
+                &HashMap::new(),
+                &make_options(&[(key.as_str(), flags.as_slice())]),
+            );
+            q.regex_terms[word].joined()
+        };
+        for term in ["דלבבות", "אלבבות"] {
+            assert!(accepts(&aramaic("לבבות דקל", 0), term), "{term}");
+        }
+        for term in ["דללבות", "וללבות"] {
+            assert!(accepts(&aramaic("דקל ללבות", 1), term), "{term}");
+        }
+    }
+
+    #[test]
+    fn vocalized_phrase_keeps_affixes_at_the_joined_budget() {
+        let flags = make_options(&[(
+            "בראשית_0",
+            &[
+                (OPT_TYPO, true),
+                (OPT_GRAM_PREFIX, true),
+                (OPT_ARAMAIC_PREFIX, true),
+            ],
+        )]);
+        let q = prepare_advanced_query_vocalized(
+            "בראשית שלום",
+            0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &flags,
+            &VocalizedFlags::new(true, false),
+        );
+        let pattern = q.regex_terms[0].joined();
+        for term in ["בראשית", "ובראשית", "דבראשית", "וּבְרֵאשִׁית"]
+        {
+            assert!(accepts(&pattern, term), "lost {term}");
+        }
+        assert!(budget_chars(&pattern) <= MAX_PATTERN_CHARS + MAX_TYPO_EDIT_CHARS);
+    }
+
+    #[test]
+    fn final_letter_suffix_windows_keep_phrase_typos() {
+        let flags = make_options(&[(
+            "אברהם_0",
+            &[
+                (OPT_TYPO, true),
+                (OPT_SPELLING, true),
+                (OPT_SUFFIX, true),
+                (OPT_ARAMAIC_PREFIX, true),
+            ],
+        )]);
+        let q = prepare_advanced_query("אברהם שלום", 0, &HashMap::new(), &HashMap::new(), &flags);
+        let pattern = q.regex_terms[0].joined();
+        for term in ["אברהם", "אברעם", "ואברעם"] {
+            assert!(accepts(&pattern, term), "lost {term}");
+        }
+        assert!(budget_chars(&pattern) <= MAX_PATTERN_CHARS + MAX_TYPO_EDIT_CHARS);
+    }
+
+    #[test]
+    fn spelling_and_suffix_windows_keep_initial_insertion_typos() {
+        // With no prefix to share, wrapping each spelling form's arms in
+        // another alternation would spend the budget on grouping and drop
+        // these insertion variants that follow the common substitutions.
+        let flags = make_options(&[(
+            "אברהם_0",
+            &[(OPT_TYPO, true), (OPT_SPELLING, true), (OPT_SUFFIX, true)],
+        )]);
+        let q = prepare_advanced_query("אברהם שלום", 0, &HashMap::new(), &HashMap::new(), &flags);
+        let pattern = q.regex_terms[0].joined();
+        for term in ["אברהם", "ואברהם", "יאברהם"] {
+            assert!(accepts(&pattern, term), "lost {term}");
+        }
     }
 
     #[test]
@@ -3440,12 +5359,11 @@ mod tests {
             aramaic_prefix: true,
             ..Default::default()
         };
-        let core = VocCore {
-            pattern: vocalized_free_pattern("מלכה"),
-            base_len: 4,
-        };
-        let p = word_to_pattern_vocalized(&core, &flags);
-        assert!(p.starts_with(&voc_gram_prefix_group()), "{p}");
+        let p = word_to_pattern_vocalized("מלכה", &VocalizedFlags::default(), &flags);
+        assert!(
+            p.starts_with(&prefix_group(ARAMAIC_PREFIX_ALTS_A, true)),
+            "{p}"
+        );
     }
 
     #[test]
@@ -3507,10 +5425,10 @@ mod tests {
 
     #[test]
     fn single_word_budget_relaxes_branch_count() {
-        // With the phrase budget, typo+partial caps at MAX_TYPO_VARIATIONS
-        // branches; the single-word budget must go beyond it. A long word is
-        // needed to saturate both caps — a 3-letter word's edit-distance-1
-        // neighborhood is naturally smaller than the raised phrase cap.
+        // With the phrase budget, typo+partial caps the sampled variants at
+        // MAX_TYPO_VARIATIONS branches, the full edits after them; the
+        // single-word budget must go beyond it. A long word is needed to
+        // saturate both caps.
         let flags = WordFlags {
             typo: true,
             partial: true,
@@ -3518,9 +5436,15 @@ mod tests {
         };
         let phrase = build_word_regex("בראשית", &flags, &[], &PHRASE_BUDGET);
         let single = build_word_regex("בראשית", &flags, &[], &SINGLE_WORD_BUDGET);
-        assert_eq!(phrase.branches().len(), MAX_TYPO_VARIATIONS);
+        let first_edit = word_to_pattern(&generate_typo_edits("בראשית").next().unwrap(), &flags);
+        let first_edit_at = phrase.branches().iter().position(|b| *b == first_edit);
+        assert_eq!(first_edit_at, Some(MAX_TYPO_VARIATIONS));
+        assert_eq!(
+            phrase.branches()[..MAX_TYPO_VARIATIONS],
+            single.branches()[..MAX_TYPO_VARIATIONS]
+        );
         assert!(
-            single.branches().len() > MAX_TYPO_VARIATIONS,
+            single.branches().len() > phrase.branches().len(),
             "single-word budget produced only {} branches",
             single.branches().len()
         );
@@ -3669,13 +5593,36 @@ mod tests {
     }
 
     #[test]
-    fn missing_custom_spacing_entry_gets_max_custom_value() {
-        // Mirrors display_highlight::spacing_for_gaps: a pair with no entry
-        // falls back to the widest custom value, not to `distance` or zero.
+    fn issue_6102_missing_custom_spacing_entry_uses_global_distance() {
         let mut raw = HashMap::new();
         raw.insert("1-2".to_string(), "5".to_string());
         let gaps = resolve_gaps(&raw, 3, 3);
-        assert_eq!(gaps, vec![5, 5]);
+        assert_eq!(gaps, vec![3, 5]);
+    }
+
+    #[test]
+    fn issue_6102_narrow_custom_gap_does_not_shrink_other_pairs() {
+        let raw = HashMap::from([("1-2".to_string(), "1".to_string())]);
+        assert_eq!(resolve_gaps(&raw, 7, 4), vec![7, 1, 7]);
+    }
+
+    #[test]
+    fn issue_6102_invalid_and_unrelated_entries_leave_global_gaps() {
+        let raw = HashMap::from([
+            ("0-1".to_string(), "invalid".to_string()),
+            ("2-3".to_string(), "5".to_string()),
+            ("99-100".to_string(), "40".to_string()),
+        ]);
+        assert_eq!(resolve_gaps(&raw, 3, 4), vec![3, 3, 5]);
+    }
+
+    #[test]
+    fn issue_6102_zero_and_negative_overrides_still_mean_adjacent() {
+        let raw = HashMap::from([
+            ("0-1".to_string(), "0".to_string()),
+            ("1-2".to_string(), "-7".to_string()),
+        ]);
+        assert_eq!(resolve_gaps(&raw, 4, 4), vec![0, 0, 4]);
     }
 
     #[test]
@@ -3779,7 +5726,7 @@ mod tests {
         let q = prepare_advanced_query("ספר", 0, &HashMap::new(), &HashMap::new(), &so);
         assert_eq!(
             joined_terms(&q),
-            vec!["(?:ו|מ|דא|א|כש|כ|ב|ש|ל|ה|ד)?(?:כ|ב|ש|ל|ה|ד)?(?:ה)?ספר"]
+            vec!["(?:ו|מ|דא|כש|כ|ב|ש|ל|ה|ד)?(?:כש|כ|ב|ש|ל|ה|ד)?(?:ה)?ספר"]
         );
     }
 
@@ -3795,7 +5742,7 @@ mod tests {
         };
         let p = word_to_pattern("בוא", &flags);
         // Every branch carries the rich group; דא must be present.
-        assert!(p.contains("(?:ו|מ|דא|א|כש|כ|ב|ש|ל|ה|ד)?"), "{p}");
+        assert!(p.contains("(?:ו|מ|דא|כש|כ|ב|ש|ל|ה|ד)?"), "{p}");
     }
 
     // ── compute_max_expansions ───────────────────────────────────────────

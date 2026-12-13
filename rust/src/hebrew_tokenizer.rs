@@ -1,7 +1,10 @@
+use std::borrow::Cow;
+
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 
 use crate::hebrew_query::{
-    fold_presentation_form, is_attached_mark, is_invisible_char, is_word_mark,
+    canonical_mark_order, fold_presentation_form, is_attached_mark, is_invisible_char,
+    is_word_mark, CGJ,
 };
 
 /// טוקנייזר עברי שמתנהג כמו SimpleTokenizer עם שלוש תוספות:
@@ -20,15 +23,14 @@ use crate::hebrew_query::{
 ///   "א.ב"     → ["אב"]       (נקודה שקופה — לא שוברת ולא נכללת)
 ///   "עא:"     → ["עא"]       (פיסוק בסוף — מחוץ לטוקן)
 ///
-/// עם `emit_quote_free` (מצב האינדוקס): טוקן שמכיל גרש/גרשיים פולט מיד
-/// אחריו טוקן-תאום נטול-גרשיים באותה עמדה ובאותם offsets (כמו נרדפת), כך
-/// שחיפוש "רמבם" מוצא גם `רמב"ם` ושאילתה שמסירה גרשיים מוצאת את שתי
-/// הצורות. בצד השאילתה נרשמים האנליזטורים בלי הפליטה הכפולה — שאילתה
-/// לעולם לא מתפרקת לשני טוקנים על אותה מילה.
+/// עם `emit_quote_free` (אנליזטורי התצוגה ו-`lineEdge`): טוקן שמכיל גרש/גרשיים
+/// פולט מיד אחריו טוקן-תאום נטול-גרשיים באותה עמדה ובאותם offsets, כך שהדגשה
+/// של `רמבם` צובעת `רמב"ם`. השדות עצמם מאונדקסים בלי התאום (סכמה 6) — שאילתה
+/// מגיעה לצורות עם הגרשיים דרך `quote_expansion`.
 ///
 /// עם `keep_marks` (השדה המנוקד, `textVocalized`): ניקוד/טעמים/combining
-/// *נשמרים* בטקסט הטוקן. גבולות הטוקנים ומיקומיהם זהים אחד-לאחד בשני
-/// המצבים (סימן צמוד הוא תו-מילה בשניהם), כך ששני השדות של אותה שורה
+/// *נשמרים* בטקסט הטוקן, בסדר הקנוני ובלי CGJ ([`canonical_mark_order`]). גבולות
+/// הטוקנים ומיקומיהם זהים אחד-לאחד בשני המצבים (סימן צמוד הוא תו-מילה בשניהם), כך ששני השדות של אותה שורה
 /// מטוקננים לאותן עמדות; רק טקסט הטרם שונה.
 #[derive(Clone, Default)]
 pub struct HebrewTokenizer {
@@ -45,6 +47,8 @@ pub struct HebrewTokenStream<'a> {
     emit_quote_free: bool,
     /// טוקן-תאום נטול-גרשיים שממתין להיפלט (ראו `emit_quote_free`).
     pending_quote_free: Option<Token>,
+    /// הטוקן הקודם הוא X של זוג `(X) [Y]` — הבא (Y) נפלט באותה עמדה.
+    share_next_position: bool,
 }
 
 impl Tokenizer for HebrewTokenizer {
@@ -59,6 +63,7 @@ impl Tokenizer for HebrewTokenizer {
             keep_marks: self.keep_marks,
             emit_quote_free: self.emit_quote_free,
             pending_quote_free: None,
+            share_next_position: false,
         }
     }
 }
@@ -72,7 +77,7 @@ impl Tokenizer for HebrewTokenizer {
 /// וסוף-פסוק: בקורפוס הוא מדביק בעיקר מספרי הערות-שוליים (`רעהו,10`)
 /// ופיסוק חסר-רווח (`שלום,עולם`).
 #[inline]
-fn is_transparent(c: char) -> bool {
+pub(crate) fn is_transparent(c: char) -> bool {
     matches!(
         c,
         '*' | '[' | ']' | '^' | '$' | '\\' | '+' | '.' | '~' | '`'
@@ -82,13 +87,13 @@ fn is_transparent(c: char) -> bool {
 /// גרש: ASCII, עברי (U+05F3), או ציטוט-יחיד טיפוגרפי (U+2018/U+2019 —
 /// ברינדור RTL שתי הצורות משמשות באותו תפקיד, ראו סריקת הקורפוס).
 #[inline]
-fn is_geresh(c: char) -> bool {
+pub(crate) fn is_geresh(c: char) -> bool {
     matches!(c, '\'' | '\u{05F3}' | '\u{2018}' | '\u{2019}')
 }
 
 /// גרשיים: ASCII, עברי (U+05F4), או ציטוט-כפול טיפוגרפי (U+201C/U+201D).
 #[inline]
-fn is_gershayim(c: char) -> bool {
+pub(crate) fn is_gershayim(c: char) -> bool {
     matches!(c, '"' | '\u{05F4}' | '\u{201C}' | '\u{201D}')
 }
 
@@ -99,7 +104,25 @@ fn is_gershayim(c: char) -> bool {
 /// הכלליים שנשמרים בטקסט (תעתיק ערבית-יהודית: `כלת̇ום`).
 #[inline]
 pub(crate) fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || is_word_mark(c)
+    // מסלול מהיר לאותיות עבריות ול-ASCII: חיפוש טבלאות Unicode הוא רוב זמן הטוקניזציה.
+    if is_hebrew_letter(c) || c.is_ascii_alphanumeric() {
+        return true;
+    }
+    !c.is_ascii() && (c.is_alphanumeric() || is_word_mark(c))
+}
+
+/// תו שפותח טוקן: אות/ספרה של ממש, לא סימן צמוד (ראו [`next_token_boundaries`]).
+#[inline]
+pub(crate) fn starts_token(c: char) -> bool {
+    if is_hebrew_letter(c) || c.is_ascii_alphanumeric() {
+        return true;
+    }
+    !c.is_ascii() && c.is_alphanumeric() && !is_word_mark(c)
+}
+
+#[inline]
+fn is_hebrew_letter(c: char) -> bool {
+    matches!(c, '\u{05D0}'..='\u{05EA}')
 }
 
 /// האם `c` יכול להופיע *בתוך* טוקן בלי לשבור אותו: תו-מילה, תו שקוף
@@ -112,6 +135,13 @@ pub(crate) fn is_word_char(c: char) -> bool {
 #[inline]
 pub(crate) fn continues_token(c: char) -> bool {
     is_word_char(c) || is_transparent(c) || is_geresh(c) || is_gershayim(c)
+}
+
+/// Puts `text`'s marks in canonical order ([`canonical_mark_order`]).
+fn sort_marks(text: &mut String) {
+    if let Cow::Owned(sorted) = canonical_mark_order(text) {
+        *text = sorted;
+    }
 }
 
 /// דוחף `"` לטקסט הטוקן, אלא אם הוא כבר מסתיים ב-`"`. שני רצפי-גרשיים
@@ -152,7 +182,7 @@ pub(crate) fn next_token_boundaries(text: &str, start_byte: usize) -> Option<(us
     // טוקן שמתרוקן אחרי הסרת הסימנים.
     let tok_start_rel = slice
         .char_indices()
-        .find(|(_, c)| c.is_alphanumeric() && !is_word_mark(*c))
+        .find(|(_, c)| starts_token(*c))
         .map(|(i, _)| i)?;
 
     let tok_start = start_byte + tok_start_rel;
@@ -218,6 +248,52 @@ pub(crate) fn next_token_boundaries(text: &str, start_byte: usize) -> Option<(us
     Some((tok_start, tok_start + tok_end_rel))
 }
 
+/// זוג קריאות של מילה אחת: `(X) [Y]` — קרי וכתיב במקרא, ותיקון נוסח
+/// "(מחק) [גרוס]" בשאר הספרים. כש-`[tok_start, tok_end)` הוא X, מחזיר את
+/// גבולות Y. שתיהן מאונדקסות באותה עמדה, כך שביטוי נמצא עם כל אחת מהן.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PairedReading {
+    pub second_start: usize,
+    pub second_end: usize,
+    /// Byte immediately after the closing `]`, including trailing punctuation
+    /// inside the brackets (e.g. the maqaf in `[לכה־]נא`).
+    pub after_pair: usize,
+}
+
+/// A trailing separator inside a reading does not add another token. Brackets
+/// and markup delimiters are excluded so nested or incomplete readings cannot
+/// be mistaken for a complete pair.
+fn is_reading_suffix(c: char) -> bool {
+    !is_word_char(c) && !matches!(c, '(' | ')' | '[' | ']' | '<' | '>')
+}
+
+pub(crate) fn paired_reading_after(
+    text: &str,
+    tok_start: usize,
+    tok_end: usize,
+) -> Option<PairedReading> {
+    if !text[..tok_start].ends_with('(') {
+        return None;
+    }
+    let after_close = text[tok_end..]
+        .trim_start_matches(is_reading_suffix)
+        .strip_prefix(')')?;
+    let after_open = after_close.trim_start().strip_prefix('[')?;
+    let y_start = text.len() - after_open.len();
+    let (start, end) = next_token_boundaries(text, y_start)?;
+    if start != y_start {
+        return None;
+    }
+    let after_pair = text[end..]
+        .trim_start_matches(is_reading_suffix)
+        .strip_prefix(']')?;
+    Some(PairedReading {
+        second_start: start,
+        second_end: end,
+        after_pair: text.len() - after_pair.len(),
+    })
+}
+
 impl<'a> TokenStream for HebrewTokenStream<'a> {
     fn advance(&mut self) -> bool {
         // טוקן-תאום ממתין (נטול-גרשיים, אותה עמדה) — נפלט לפני המילה הבאה.
@@ -240,7 +316,8 @@ impl<'a> TokenStream for HebrewTokenStream<'a> {
                         // הרגיל, נשמר במצב המנוקד — למעט varika (U+FB1E),
                         // שהוא Presentation Form ומקופל ל-"" בהמשך.
                         if is_word_mark(c) && c != '\u{FB1E}' {
-                            if self.keep_marks {
+                            // Dropping CGJ here lets the quotes around it merge as in `text`.
+                            if self.keep_marks && c != CGJ {
                                 self.token.text.push(c);
                             }
                             continue;
@@ -271,24 +348,38 @@ impl<'a> TokenStream for HebrewTokenStream<'a> {
                             self.token.text.push(c);
                         }
                     }
+                    if self.keep_marks {
+                        sort_marks(&mut self.token.text);
+                    }
                 } else {
                     self.token.text.push_str(tok_text);
                 }
                 self.token.offset_from = tok_start;
                 self.token.offset_to = tok_end;
-                self.token.position = self.token_count;
-                self.token_count += 1;
+                if self.share_next_position {
+                    self.share_next_position = false;
+                    self.token.position = self.token_count - 1;
+                } else {
+                    self.token.position = self.token_count;
+                    self.token_count += 1;
+                }
+                self.share_next_position =
+                    paired_reading_after(self.text, tok_start, tok_end).is_some();
                 self.byte_pos = tok_end;
                 // מצב אינדוקס: מילה עם גרש/גרשיים מטמיעה גם את צורתה
                 // הנקייה באותה עמדה ובאותם offsets — שאילתות phrase רואות
                 // עמדה אחת, וההדגשה יורשת את טווח המילה המקורית.
                 if self.emit_quote_free && self.token.text.contains(['\'', '"']) {
-                    let stripped: String = self
+                    let mut stripped: String = self
                         .token
                         .text
                         .chars()
                         .filter(|c| *c != '\'' && *c != '"')
                         .collect();
+                    // A removed quote can join two mark runs.
+                    if self.keep_marks {
+                        sort_marks(&mut stripped);
+                    }
                     if !stripped.is_empty() && stripped != self.token.text {
                         let mut dup = self.token.clone();
                         dup.text = stripped;
@@ -331,6 +422,102 @@ mod tests {
             out.push((stream.token().offset_from, stream.token().offset_to));
         }
         out
+    }
+
+    fn positions(text: &str) -> Vec<(String, usize)> {
+        let mut tokenizer = HebrewTokenizer::default();
+        let mut stream = tokenizer.token_stream(text);
+        let mut out = Vec::new();
+        while stream.advance() {
+            out.push((stream.token().text.clone(), stream.token().position));
+        }
+        out
+    }
+
+    #[test]
+    fn paired_readings_share_one_position() {
+        let p = |w: &str, n: usize| (w.to_string(), n);
+        assert_eq!(
+            positions("הארץ (הוצא) [היצא] אתך"),
+            vec![p("הארץ", 0), p("הוצא", 1), p("היצא", 1), p("אתך", 2)]
+        );
+        // בלי רווח בין הזוג, ועם גרש בקריאה הראשונה.
+        assert_eq!(
+            positions("סימן (ח')[ו'] שם"),
+            vec![p("סימן", 0), p("ח'", 1), p("ו'", 1), p("שם", 2)]
+        );
+        assert_eq!(
+            positions("בלק (לך) [לכה־]נא"),
+            vec![p("בלק", 0), p("לך", 1), p("לכה", 1), p("נא", 2)]
+        );
+        assert_eq!(
+            positions("אמר(ת) [רבא] משום"),
+            vec![p("אמר", 0), p("ת", 1), p("רבא", 1), p("משום", 2)]
+        );
+        assert_eq!(
+            positions("(א)[ב](ג)[ד] סוף"),
+            vec![p("א", 0), p("ב", 0), p("ג", 1), p("ד", 1), p("סוף", 2)]
+        );
+    }
+
+    #[test]
+    fn quote_free_twins_preserve_paired_positions_and_source_offsets() {
+        let text = "סימן (ח')[ו'] (ט')[י'] שם";
+        let mut tokenizer = HebrewTokenizer {
+            emit_quote_free: true,
+            keep_marks: false,
+        };
+        let mut stream = tokenizer.token_stream(text);
+        let mut tokens = Vec::new();
+        while stream.advance() {
+            let token = stream.token();
+            tokens.push((
+                token.text.clone(),
+                token.position,
+                text[token.offset_from..token.offset_to].to_string(),
+            ));
+        }
+        let expected = [
+            ("סימן", 0, "סימן"),
+            ("ח'", 1, "ח'"),
+            ("ח", 1, "ח'"),
+            ("ו'", 1, "ו'"),
+            ("ו", 1, "ו'"),
+            ("ט'", 2, "ט'"),
+            ("ט", 2, "ט'"),
+            ("י'", 2, "י'"),
+            ("י", 2, "י'"),
+            ("שם", 3, "שם"),
+        ];
+        assert_eq!(
+            tokens,
+            expected
+                .map(|(term, position, source)| (term.to_string(), position, source.to_string()))
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn only_a_full_pair_shares_a_position() {
+        let p = |w: &str, n: usize| (w.to_string(), n);
+        assert_eq!(
+            positions("כי [אם] עונותיכם"),
+            vec![p("כי", 0), p("אם", 1), p("עונותיכם", 2)]
+        );
+        // יותר ממילה אחת בתוך הסוגריים — לא זוג.
+        assert_eq!(
+            positions("(ה' אלי) [אלי ה']"),
+            vec![p("ה'", 0), p("אלי", 1), p("אלי", 2), p("ה'", 3)]
+        );
+        // סוגר מרובע שנמשך לאות (השלמה תוך-מילית) — לא זוג.
+        assert_eq!(positions("(לא) [א]מר"), vec![p("לא", 0), p("אמר", 1)]);
+        for text in ["(א־ב) [ג]", "(א) [ב,ג]"] {
+            assert_eq!(
+                positions(text).iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+                vec![0, 1, 2],
+                "multi-token reading was collapsed: {text}"
+            );
+        }
     }
 
     #[test]
@@ -735,6 +922,51 @@ mod tests {
         assert_eq!(tokenize_vocalized("מ\u{FB1D}ם"), vec!["מ\u{05D9}\u{05B4}ם"]);
     }
 
+    #[test]
+    fn vocalized_tokens_use_canonical_mark_order() {
+        let text = "ב\u{05BC}\u{05B8}רָא \u{FB2C}\u{05B8}ם";
+        let mut tokenizer = HebrewTokenizer {
+            keep_marks: true,
+            ..Default::default()
+        };
+        let mut stream = tokenizer.token_stream(text);
+        let mut tokens = Vec::new();
+        while stream.advance() {
+            let t = stream.token();
+            tokens.push((t.text.clone(), t.offset_from, t.offset_to));
+        }
+        let second = "ב\u{05BC}\u{05B8}רָא ".len();
+        assert_eq!(
+            tokens,
+            vec![
+                ("ב\u{05B8}\u{05BC}רָא".to_string(), 0, second - 1),
+                ("ש\u{05B8}\u{05BC}\u{05C1}ם".to_string(), second, text.len()),
+            ]
+        );
+        // The plain tokenizer drops the marks either way.
+        assert_eq!(tokenize(text), vec!["ברא", "שם"]);
+    }
+
+    #[test]
+    fn vocalized_tokens_drop_cgj() {
+        // ירושלַ͏ִם: the marks around the CGJ sort as one run.
+        let word = "י\u{05B0}ר\u{05BD}ו\u{05BC}ש\u{05B8}\u{05C1}ל\u{05B7}\u{034F}\u{05B4}ם";
+        let text = format!("{word} עיר");
+        let mut tokenizer = HebrewTokenizer {
+            keep_marks: true,
+            ..Default::default()
+        };
+        let mut stream = tokenizer.token_stream(&text);
+        assert!(stream.advance());
+        let t = stream.token();
+        assert_eq!(
+            t.text,
+            "י\u{05B0}ר\u{05BD}ו\u{05BC}ש\u{05B8}\u{05C1}ל\u{05B4}\u{05B7}ם"
+        );
+        assert_eq!((t.offset_from, t.offset_to), (0, word.len()));
+        assert_eq!(tokenize(&text), vec!["ירושלם", "עיר"]);
+    }
+
     // ── בדיקות property (זרע קבוע — דטרמיניסטי, בלי תלות חדשה) ──────────
 
     /// xorshift64 — מחולל פסאודו-אקראי זעיר ודטרמיניסטי לבדיקות.
@@ -754,7 +986,8 @@ mod tests {
         '\u{2019}', '\u{201C}', '\u{201D}', ' ', ' ', '-', '\u{05BE}', '|', ',', ';', ':', '!',
         '?', '(', ')', '{', '}', '\u{05C0}', '\u{05C3}', '.', '[', ']', '*', '+', '\u{200F}',
         '\u{FEFF}', '\u{05B0}', '\u{05B8}', '\u{05BC}', '\u{0591}', '\u{05A3}', '\u{0307}',
-        '\u{0300}', '\u{FB1E}', '\u{FB1D}', '\u{FB2A}', '\u{FB4F}',
+        '\u{0300}', '\u{FB1E}', '\u{FB1D}', '\u{FB2A}', '\u{FB4F}', '\u{05C1}', '\u{0323}',
+        '\u{034F}',
     ];
 
     fn random_string(state: &mut u64, alphabet: &[char], max_len: usize) -> String {
@@ -787,6 +1020,12 @@ mod tests {
                     }
                     for (idx, t) in tokens.iter().enumerate() {
                         assert!(!t.text.is_empty(), "empty token for {s:?}");
+                        assert!(
+                            !keep_marks
+                                || matches!(canonical_mark_order(&t.text), Cow::Borrowed(_)),
+                            "marks out of canonical order in {:?} for {s:?}",
+                            t.text
+                        );
                         assert!(
                             t.offset_from < t.offset_to
                                 && s.is_char_boundary(t.offset_from)
@@ -838,6 +1077,22 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fast_paths_agree_with_unicode_predicates_for_every_char() {
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            assert_eq!(
+                is_word_char(c),
+                c.is_alphanumeric() || is_word_mark(c),
+                "is_word_char({c:?})"
+            );
+            assert_eq!(
+                starts_token(c),
+                c.is_alphanumeric() && !is_word_mark(c),
+                "starts_token({c:?})"
+            );
         }
     }
 

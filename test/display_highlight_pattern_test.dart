@@ -26,15 +26,59 @@ HighlightPattern _pattern(
   return pattern!;
 }
 
-RegExp _compile(String pattern) => RegExp(pattern, caseSensitive: false);
+RegExp _compile(String pattern) =>
+    RegExp(pattern, caseSensitive: false, unicode: false);
+
+class _PreparedPattern {
+  const _PreparedPattern(this.pattern);
+  final HighlightPattern pattern;
+
+  List<HighlightMatch> matches(String text) => pattern.matcher!.findMatches(
+    data: text,
+    requireTokenBoundaries: pattern.wordBoundaryEligible,
+  );
+  bool hasMatch(String text) => matches(text).isNotEmpty;
+  HighlightMatch? firstMatch(String text) => matches(text).firstOrNull;
+}
 
 Future<void> main() async {
   final skipReason = await initNativeEngine();
 
+  test('PDF selects complete lines before falling back to the page', () {
+    final pattern = _pattern('hello world');
+    List<String> words(String text) => [
+      for (final match in pattern.matcher!.findPdfWordMatches(
+        data: text,
+        requireTokenBoundaries: pattern.wordBoundaryEligible,
+      ))
+        text.substring(match.start, match.end),
+    ];
+
+    expect(words('😀 <Hello> world\r\nhello alone'), ['Hello', 'world']);
+    expect(words('😀 <Hello>\r\nworld'), ['Hello', 'world']);
+    expect(words('Hello alone\nhello again'), isEmpty);
+  }, skip: skipReason ?? false);
+
+  test('PDF word threshold counts distinct query words', () {
+    final pattern = _pattern('hello hello world');
+    const text = 'hello hello\nworld';
+    final matches = pattern.matcher!.findPdfWordMatches(
+      data: text,
+      requireTokenBoundaries: pattern.wordBoundaryEligible,
+      wordMatchMode: WordMatchMode.atLeast,
+      wordMatchCount: 2,
+    );
+    expect(matches.map((m) => text.substring(m.start, m.end)), [
+      'hello',
+      'hello',
+      'world',
+    ]);
+  }, skip: skipReason ?? false);
+
   group('generateHighlightPattern', () {
     test('מילה בודדת נתפסת בטקסט נקי ובטקסט מנוקד', () {
       final hl = _pattern('כל');
-      final regex = _compile(hl.combinedPattern);
+      final regex = _PreparedPattern(hl);
       expect(regex.hasMatch('כל יום טוב'), isTrue);
       expect(regex.hasMatch('הָיָה כָּל הַיּוֹם'), isTrue);
       expect(hl.wordBoundaryEligible, equals([true]));
@@ -42,18 +86,18 @@ Future<void> main() async {
 
     test('ביטוי רב-מילים נתפס רק ברצף', () {
       final hl = _pattern('כל היום');
-      final regex = _compile(hl.combinedPattern);
+      final regex = _PreparedPattern(hl);
       expect(regex.hasMatch('היה זה כל היום טוב'), isTrue);
       expect(regex.hasMatch('כל הספרים היו שם'), isFalse);
     });
 
     test('פיסוק ותגי HTML בין מילים אינם שוברים התאמה', () {
       final hl = _pattern('רבי יוחנן הוא', distance: 1);
-      final regex = _compile(hl.combinedPattern);
+      final regex = _PreparedPattern(hl);
       expect(regex.hasMatch('רבי יוחנן: הוא אפילו'), isTrue);
       expect(
-        _compile(
-          _pattern('אמר רבי יוחנן').combinedPattern,
+        _PreparedPattern(
+          _pattern('אמר רבי יוחנן'),
         ).hasMatch('אמר <b>רבי</b> יוחנן'),
         isTrue,
       );
@@ -62,7 +106,7 @@ Future<void> main() async {
     test('תג שבירה בין מילים הוא מפריד — כמו הרווח שהאינדוקס רואה', () {
       // Otzaria/otzaria#949: `<br>` הופך לרווח באינדוקס, ולכן שתי מילים
       // משני צדי מעבר שורה הן טוקנים סמוכים וההדגשה חייבת לתפוס אותן.
-      final regex = _compile(_pattern('תדע זרעך').combinedPattern);
+      final regex = _PreparedPattern(_pattern('תדע זרעך'));
       expect(regex.hasMatch('תדע<br>זרעך'), isTrue);
       expect(regex.hasMatch('תדע<br/>זרעך'), isTrue);
       expect(regex.hasMatch('תדע</P><P>זרעך'), isTrue, reason: 'אדיש לרישיות');
@@ -70,22 +114,67 @@ Future<void> main() async {
       expect(regex.hasMatch('תדע<b>זרעך'), isFalse);
     });
 
+    test('תג sup הוא גבול מילה, ואות תלויה נשארת בתוך המילה', () {
+      // תוכן ה-sup (סימן הערה) הוא מילה משלו באינדוקס, ואינו נדבק לשכנותיו.
+      const note =
+          'גוף<sup class="footnote-marker">א</sup><i class="footnote">הרי זה</i>';
+      expect(_PreparedPattern(_pattern('הרי זה')).hasMatch(note), isTrue);
+      expect(_PreparedPattern(_pattern('אהרי')).hasMatch(note), isFalse);
+      expect(
+        _PreparedPattern(_pattern('מנשה')).hasMatch('מְ<sup>נַ</sup>שֶּׁה'),
+        isTrue,
+      );
+    });
+
+    test('תווי כיווניות סביב אות תלויה משמרים התאמה וטווחי UTF16', () {
+      final matcher = _PreparedPattern(_pattern('מנשה'));
+      for (final word in [
+        'מ\u200F<sup>נ</sup>שה',
+        'מ<sup>\u200Eנ</sup>שה',
+        'מ<sup>נ\u034F</sup>\u2069שה',
+        'מ\u2067<b>\u200E<SUB>\u034F<i>נַ\u2069</i></SUB></b>\uFEFFשה',
+      ]) {
+        final text = '😀 $word';
+        final matches = matcher.matches(text);
+        expect(matches, hasLength(1), reason: text);
+        expect(matches.single.start, 3);
+        expect(matches.single.end, text.length);
+      }
+      for (final text in [
+        'מ\u200F<sup class="footnote-marker">נ</sup>שה',
+        'מ\u200F<br><sup>נ</sup>שה',
+        'מ<sup>נ</sup>\u200F שה',
+      ]) {
+        expect(matcher.hasMatch(text), isFalse, reason: text);
+      }
+    });
+
     test('מרווח מותאם מאפשר מילים ביניים עד הגבול', () {
       final hl = _pattern('כל היום', spacing: {'0-1': '1'});
-      final regex = _compile(hl.combinedPattern);
+      final regex = _PreparedPattern(hl);
       expect(regex.hasMatch('היה זה כל דבר היום טוב'), isTrue);
       expect(regex.hasMatch('היה זה כל דבר נוסף היום טוב'), isFalse);
     });
 
-    test('ערך מרווח יחיד חל כברירת מחדל על כל הפערים', () {
+    test('מרווח מותאם מורחב משנה רק את הפער שנבחר', () {
       final hl = _pattern('אמר שמעון לקיש', spacing: {'0-1': '1'});
-      final regex = _compile(hl.combinedPattern);
-      expect(regex.hasMatch('אמר רבי שמעון בן לקיש'), isTrue);
+      final regex = _PreparedPattern(hl);
+      expect(regex.hasMatch('אמר רבי שמעון לקיש'), isTrue);
+      expect(regex.hasMatch('אמר רבי שמעון בן לקיש'), isFalse);
+      expect(regex.hasMatch('אמר רבי אחר שמעון לקיש'), isFalse);
+    });
+
+    test('מרווח מותאם מצומצם משאיר את המרחק הכללי בפערים האחרים', () {
+      final hl = _pattern('אמר שמעון לקיש', distance: 2, spacing: {'0-1': '0'});
+      final regex = _PreparedPattern(hl);
+      expect(regex.hasMatch('אמר שמעון בן רבי לקיש'), isTrue);
+      expect(regex.hasMatch('אמר רבי שמעון לקיש'), isFalse);
+      expect(regex.hasMatch('אמר שמעון בן רבי אחר לקיש'), isFalse);
     });
 
     test('searchDistance גלובלי מתנהג כמו מרווח מותאם', () {
       final hl = _pattern('פרעה נבון', distance: 1);
-      final regex = _compile(hl.combinedPattern);
+      final regex = _PreparedPattern(hl);
       expect(
         regex.hasMatch('וְעַתָּה יֵרֶא פַּרְעֹה אִישׁ נָבוֹן וְחָכָם'),
         isTrue,
@@ -94,13 +183,13 @@ Future<void> main() async {
 
     test('מקף בין מילים מנוקדות אינו נבלע לתוך מילה', () {
       final hl = _pattern('עקב אשר שמע אברהם');
-      final regex = _compile(hl.combinedPattern);
+      final regex = _PreparedPattern(hl);
       const text = 'עֵ֣קֶב אֲשֶׁר־שָׁמַ֣ע אַבְרָהָ֖ם בְּקֹלִ֑י';
       final match = regex.firstMatch(text);
       expect(match, isNotNull);
       // תבניות המילים מאתרות כל מילה בנפרד בתוך ההתאמה.
       var offset = 0;
-      final matched = match!.group(0)!;
+      final matched = text.substring(match!.start, match.end);
       for (final wordPattern in hl.wordPatterns) {
         final wordMatch = _compile(
           wordPattern,
@@ -117,7 +206,7 @@ Future<void> main() async {
           'שלום_0': {'כתיב מלא/חסר': true},
         },
       );
-      final regex = _compile(hl.combinedPattern);
+      final regex = _PreparedPattern(hl);
       expect(regex.hasMatch('דרשו שלם בעדה'), isTrue);
       expect(regex.hasMatch('שָׁלוֹם רב'), isTrue);
     });
@@ -130,7 +219,7 @@ Future<void> main() async {
         },
       );
       expect(hl.wordBoundaryEligible, equals([false]));
-      expect(_compile(hl.combinedPattern).hasMatch('ויאמר משה'), isTrue);
+      expect(_PreparedPattern(hl).hasMatch('ויאמר משה'), isTrue);
     });
 
     test('מילים חילופיות נתפסות באותו מיקום', () {
@@ -140,9 +229,47 @@ Future<void> main() async {
           0: ['חכם'],
         },
       );
-      final regex = _compile(hl.combinedPattern);
+      final regex = _PreparedPattern(hl);
       expect(regex.hasMatch('איש חָכָם היה'), isTrue);
       expect(regex.hasMatch('איש צַדִּיק היה'), isTrue);
+    });
+
+    test('multiword compatibility regex is a safe sentinel on Dart RegExp', () {
+      final hl = _pattern(
+        'אמר אמר אמר אמר גיטין',
+        distance: 30,
+        options: {
+          for (var i = 0; i < 4; i++) 'אמר_$i': {'קידומות': true},
+          'גיטין_4': {'קידומות': true},
+        },
+      );
+      expect(hl.matcher, isNotNull);
+      expect(hl.combinedPattern, '(?!)');
+      final text = List.filled(100, 'ואמר ').join();
+      final watch = Stopwatch()..start();
+      expect(_compile(hl.combinedPattern).hasMatch(text), isFalse);
+      expect(_PreparedPattern(hl).hasMatch(text), isFalse);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+      expect(_PreparedPattern(hl).hasMatch('גיטין $text'), isFalse);
+      expect(
+        _PreparedPattern(
+          hl,
+        ).hasMatch('$text${List.filled(31, 'דבר ').join()}גיטין'),
+        isFalse,
+      );
+    });
+
+    test('each spelling variant has its own bounded affixes', () {
+      final hl = _pattern(
+        'אמר תורה',
+        options: {
+          'תורה_1': {'חלק ממילה': true, 'כתיב מלא/חסר': true},
+        },
+      );
+      final matches = _PreparedPattern(hl).matches('אמר אאבתרה');
+      expect(matches, hasLength(1));
+      expect(matches.single.wordRanges.last.start, 7);
+      expect(matches.single.wordRanges.last.end, 10);
     });
 
     test('שאילתה ריקה או ניקוד-בלבד מחזירה null', () {
@@ -276,6 +403,16 @@ Future<void> main() async {
       final match = compileLiteral('רש"י').firstMatch('אמר רש״י כאן');
       expect(match, isNotNull);
       expect(match!.group(0), 'רש״י');
+    });
+
+    test('שאילתה ללא גרשיים תופסת ראשי תיבות מודפסים', () {
+      // Otzaria/otzaria#1054: החיפוש המקומי חייב להסכים עם ההדגשה
+      // והאינדקס, שמטמיעים גם טוקן-תאום נטול-גרשיים.
+      final regex = compileLiteral('רשי');
+      expect(regex.hasMatch('אמר רש״י כאן'), isTrue);
+      expect(regex.hasMatch("אמר רש''י כאן"), isTrue);
+      expect(regex.hasMatch('אמר רשי כאן'), isTrue);
+      expect(regex.hasMatch('אמר רש י כאן'), isFalse);
     });
 
     test('ביטוי רב-מילים עם גרש פנימי (ר׳ עקיבא) נמצא', () {

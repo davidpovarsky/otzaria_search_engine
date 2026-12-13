@@ -88,6 +88,8 @@ fn run_focused_benchmark_at_index(index_path: &str) -> Result<()> {
             max_expansions,
             ResultsOrder::Relevance,
             None,
+            None,
+            None,
         );
 
         // Actual benchmark
@@ -100,6 +102,8 @@ fn run_focused_benchmark_at_index(index_path: &str) -> Result<()> {
             slop,
             max_expansions,
             ResultsOrder::Relevance,
+            None,
+            None,
             None,
         ) {
             Ok(results) => {

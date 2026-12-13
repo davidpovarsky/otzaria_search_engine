@@ -8,26 +8,19 @@
 //!
 //! # One snapshot, for the whole build
 //!
-//! A build reads the corpus at least three times: once to derive the set of lines the
-//! recipe embeds, once to derive the text to embed, and once when the packer joins each
-//! finished vector back to its metadata. [`TantivyCorpus`] holds **one [`Searcher`]** for
-//! its whole life and never reloads, because those three reads landing on three different
-//! commits would mix a plan from one, context text from a second and metadata from a third.
-//!
-//! The packer's `source_line_sha256` would not catch that. It compares the *anchor* line's
-//! text against the corpus, and the anchor is not what moved: a short line borrows text
-//! from its neighbours, so a neighbour edited between two reads changes what was embedded
-//! while every digest still agrees.
-//!
-//! `corpus_id` is derived from the same snapshot, so the identity an artifact carries names
-//! the documents it was actually built from.
+//! A build reads the corpus more than once: to derive the set of lines the recipe embeds,
+//! to derive the text to embed, and to derive the plan again as it embeds. [`TantivyCorpus`]
+//! holds **one [`Searcher`]** for its whole life and never reloads, because those reads
+//! landing on different commits would mix a plan from one with context text from another:
+//! a short line borrows text from its neighbours, so a neighbour edited between two reads
+//! changes what was embedded while the line itself still agrees.
 //!
 //! # The set has to be checkable against something the scan did not produce
 //!
 //! [`CorpusBooks`] is the *only* source of the coverage contract: the plan is built from
-//! `book_keys()` and `book_line_ids()`, and the packer then compares the vectors against
-//! that same plan. A book this module failed to enumerate would therefore vanish from both
-//! sides at once, and coverage would confirm itself.
+//! `book_keys()` and `book_line_ids()`, and the build then holds its vectors to that same
+//! plan. A book this module failed to enumerate would therefore vanish from both sides at
+//! once, and coverage would confirm itself.
 //!
 //! So [`TantivyCorpus::open`] cross-checks its enumeration against
 //! [`Searcher::num_docs`] — a count Tantivy computes from each segment's metadata and its
@@ -37,41 +30,44 @@
 //! # What this costs
 //!
 //! `open` walks every live document twice: once over the `id` and `filePath` columns to
-//! build the book map, and once over the stored fields to derive `corpus_id`. The second
-//! decompresses the whole store. Both are build-machine costs paid once per build, and
-//! neither happens on a device — the application opens a finished artifact and never sees
-//! this type.
+//! build the book map, and once over the stored fields, so that a document it could not
+//! describe refuses the corpus before a build starts from it. The second decompresses the
+//! whole store. Both are build-machine costs paid once per build, and neither happens on a
+//! device — the application opens an installed vector set and never sees this type.
+//!
+//! # Lines whose text is in the library database
+//!
+//! An official book indexed with `TextStorage::LibraryDb` keeps no text in the index. Its
+//! lines are read from the `seforim.db` the build is given, a whole book per read, and
+//! each is verified against the index's `lineCheck` of its exact text — so
+//! `CorpusLine::text` is byte-identical to a build over an index that stored the text. A
+//! line the database cannot vouch for stops the build.
 
 use anyhow::{Context, Result};
 use otzaria_semantic_search::distribution::builder::BuildPlan;
-use otzaria_semantic_search::distribution::corpus::{CorpusBooks, CorpusIndex, CorpusLine};
+use otzaria_semantic_search::distribution::corpus::{
+    CorpusBooks, CorpusIdentity, CorpusIndex, CorpusLine,
+};
 use otzaria_semantic_search::errors::PackError;
 use otzaria_semantic_search::semantic::chunker::ChunkerConfig;
 use otzaria_semantic_search::semantic::recipe::EmbeddingRecipe;
-use otzaria_semantic_search::semantic::versioning::{CorpusIdentity, ModelIdentity};
-use sha2::{Digest, Sha256};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use otzaria_semantic_search::semantic::versioning::{ModelIdentity, TextIdentity};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 use tantivy::schema::{Facet, Value};
 use tantivy::{DocAddress, Index, ReloadPolicy, Searcher, TantivyDocument};
 
 /// The id scheme this crate builds, and the only one this adapter can order a book under.
 ///
-/// `add_text_book` composes an id as `((catalogue_order + 1) << 32) + (ordinal + 1)`, so
-/// within one book ascending ids are the lines in corpus order. That is not a convention
+/// `add_text_book` composes an id as `(book_number << 32) + (ordinal + 1)`, the book's
+/// number assigned by the engine and never 0 or shared, so within one book ascending ids
+/// are the lines in corpus order. That is not a convention
 /// this module is trusting — it is arithmetic performed a few hundred lines away in
 /// [`crate::api::search_engine`] — but it stops being true the moment the scheme changes,
 /// which is why the version is pinned here rather than assumed.
 pub const DOCUMENT_ID_SCHEME_VERSION: u32 = 1;
-
-/// Version the digest below was computed under.
-///
-/// Folded into `corpus_id` itself, so a change to *what* is hashed cannot silently produce
-/// a value that compares equal to one computed the old way. Version 2 covers every field of
-/// a line; version 1 covered only the id, the book key and the text, and therefore did not
-/// move when a re-section changed what a short line embedded.
-const CORPUS_ID_VERSION: u32 = 2;
 
 /// Where one line lives in the snapshot.
 #[derive(Debug, Clone, Copy)]
@@ -93,10 +89,83 @@ pub struct TantivyCorpus {
     /// [`DOCUMENT_ID_SCHEME_VERSION`].
     books: BTreeMap<String, Vec<u64>>,
     locations: HashMap<u64, Location>,
+    /// Book key → its `contentHash`, which one of its documents holds: 0 for a book with
+    /// none (a PDF) or with two that disagree.
+    content_hashes: HashMap<String, u64>,
     /// The plan, computed at most once. `expected_line_ids` is called by both `pack` and
     /// `validate_artifact`, and chunking the library twice to answer the same question
     /// twice is the kind of cost a build notices.
-    plan: RefCell<Option<BTreeSet<u64>>>,
+    /// A `Mutex` rather than a `RefCell`, so the corpus is `Sync`: `ensure_every_line_reads`
+    /// reads six million stored documents in parallel, and a `RefCell` anywhere in the
+    /// struct would make that impossible for a cache neither thread touches.
+    plan: Mutex<Option<BTreeSet<u64>>>,
+    /// The library database for lines whose text is not in the index; `None` when the
+    /// build was given none, which is an error only if such a line is read.
+    library: Option<Mutex<LibraryText>>,
+}
+
+/// One library row as a build reads it: the indexed (normalized) text and the
+/// `lineCheck` of the row; `None` for a row that cannot be decoded.
+type LibraryRow = Option<(String, u32, String, Vec<String>)>;
+
+/// Library-database text for a build: whole books, read once each, most recent last.
+struct LibraryText {
+    store: crate::line_source::LineStore,
+    books: VecDeque<(i64, std::sync::Arc<Vec<LibraryRow>>)>,
+}
+
+/// Books kept decoded at once. A build walks books in id order, so one would do; a few
+/// absorb the parallel read straddling a boundary.
+const LIBRARY_BOOK_CACHE: usize = 4;
+
+impl LibraryText {
+    fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            store: crate::line_source::LineStore::open(path)?,
+            books: VecDeque::new(),
+        })
+    }
+
+    /// Every row of `book_id`; `None` when the book is not in the database.
+    fn book(&mut self, book_id: i64) -> Result<Option<std::sync::Arc<Vec<LibraryRow>>>> {
+        if let Some(position) = self.books.iter().position(|(id, _)| *id == book_id) {
+            let entry = self.books.remove(position).expect("position is in range");
+            let lines = entry.1.clone();
+            self.books.push_back(entry);
+            return Ok(Some(lines));
+        }
+        let Some(rows) = self.store.fetch_book(book_id)? else {
+            return Ok(None);
+        };
+        let lines: Vec<LibraryRow> = rows
+            .into_iter()
+            .map(|row| match row {
+                crate::line_source::RowText::Found(raw) => {
+                    let check = crate::line_source::line_check(&raw);
+                    let plain = crate::api::search_engine::normalize_text_for_indexing(raw.clone());
+                    let (semantic, notes) =
+                        crate::note_spans::NoteSpans::from_html(&raw, &plain, None)
+                            .semantic_parts(&plain);
+                    Some((plain, check, semantic, notes))
+                }
+                _ => None,
+            })
+            .collect();
+        let lines = std::sync::Arc::new(lines);
+        if self.books.len() == LIBRARY_BOOK_CACHE {
+            self.books.pop_front();
+        }
+        self.books.push_back((book_id, lines.clone()));
+        Ok(Some(lines))
+    }
+}
+
+/// What a line needs from the library database when the index holds no text for it.
+struct LibraryLine {
+    book_id: i64,
+    ordinal: u64,
+    /// The `lineCheck` the index recorded; `None` when it has none.
+    line_check: Option<u32>,
 }
 
 impl TantivyCorpus {
@@ -114,12 +183,15 @@ impl TantivyCorpus {
     /// index this build cannot read is a `Result` rather than a panic from inside tantivy.
     pub fn from_index_path(
         index_path: &Path,
-        library_version: impl Into<String>,
+        library_db: Option<&Path>,
+        library_version: u32,
+        library_release_tag: impl Into<String>,
         chunking: ChunkerConfig,
     ) -> Result<Self> {
         let compatibility =
             crate::api::search_engine::check_index_compatibility(index_path.display().to_string());
         ensure_compatible(&compatibility)?;
+        crate::api::search_engine::ensure_semantic_projection(index_path, &chunking)?;
 
         // `open_in_dir`, never `open_or_create`: a path that holds no index is an error to
         // report, not an index to invent.
@@ -132,7 +204,13 @@ impl TantivyCorpus {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()
             .with_context(|| format!("reading the index at {}", index_path.display()))?;
-        Self::open(reader.searcher(), library_version, chunking)
+        Self::open(
+            reader.searcher(),
+            library_db,
+            library_version,
+            library_release_tag,
+            chunking,
+        )
     }
 
     /// Take the engine's current snapshot and describe it.
@@ -141,36 +219,58 @@ impl TantivyCorpus {
     /// see the module documentation for why that matters more than it looks.
     pub fn from_engine(
         engine: &crate::api::search_engine::SearchEngine,
-        library_version: impl Into<String>,
+        library_db: Option<&Path>,
+        library_version: u32,
+        library_release_tag: impl Into<String>,
         chunking: ChunkerConfig,
     ) -> Result<Self> {
-        // The schema version an artifact declares has to be one something checked, not this
-        // build's constant repeated back. `SearchEngine` validates its index's metadata
-        // against `INDEX_SCHEMA_VERSION` when it opens it; asking again here is what turns
-        // that into a precondition of building rather than a fact about the binary.
+        // The line recipe an artifact declares has to describe an index something checked,
+        // not this build's constant repeated back about whatever directory it was handed.
+        // `SearchEngine` validates its index's metadata against the schema versions this
+        // build reads when it opens it; asking again here is what turns that into a
+        // precondition of building rather than a fact about the binary.
         ensure_compatible(&engine.index_compatibility())?;
-        Self::open(engine.corpus_searcher(), library_version, chunking)
+        engine.ensure_semantic_projection(&chunking)?;
+        Self::open(
+            engine.corpus_searcher(),
+            library_db,
+            library_version,
+            library_release_tag,
+            chunking,
+        )
     }
 
     /// Take a snapshot of `searcher` and describe it.
     ///
-    /// `library_version` is the catalogue release the index was built from — the one fact
-    /// here that no index can report about itself. Everything else is read or derived:
-    /// `corpus_id` from the documents, the schema version from this build, and the id
-    /// scheme from the code that composes the ids.
+    /// `library_version` is the catalogue release the index was built from (the library's
+    /// `db_version`), and `library_release_tag` the name it was published under — the facts
+    /// here that no index can report about itself. Everything else is this build's: the line
+    /// recipe ([`LINE_TEXT_VERSION`](crate::api::search_engine::LINE_TEXT_VERSION)) is the
+    /// code that turned the library into these documents, and the id scheme the code that
+    /// composes their ids.
     ///
     /// `pub(crate)`, so the only way in is [`Self::from_engine`]. A bare `Searcher` carries
-    /// no evidence that the index it came from is one this build can read — the schema it
-    /// would then be labelled with is this crate's constant, not a value anything checked —
-    /// and an artifact labelled with an unverified schema version is an artifact that opens
-    /// against the wrong index.
+    /// no evidence that the index it came from is one this build can read — the line recipe
+    /// it would then be labelled with is this crate's constant, not a value anything
+    /// checked — and an artifact labelled with an unverified recipe is an artifact that
+    /// opens against the wrong index.
     pub(crate) fn open(
         searcher: Searcher,
-        library_version: impl Into<String>,
+        library_db: Option<&Path>,
+        library_version: u32,
+        library_release_tag: impl Into<String>,
         chunking: ChunkerConfig,
     ) -> Result<Self> {
+        let library = library_db
+            .map(|path| {
+                LibraryText::open(path)
+                    .with_context(|| format!("opening the library database {}", path.display()))
+            })
+            .transpose()?
+            .map(Mutex::new);
         let mut books: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut locations: HashMap<u64, Location> = HashMap::new();
+        let mut content_hashes: HashMap<String, Option<u64>> = HashMap::new();
         let mut scanned: u64 = 0;
 
         for (segment_ord, reader) in searcher.segment_readers().iter().enumerate() {
@@ -184,6 +284,10 @@ impl TantivyCorpus {
                 .str("filePath")
                 .context("reading the `filePath` column")?
                 .context("the `filePath` column is required to group lines into books")?;
+            let hashes = reader
+                .fast_fields()
+                .u64("contentHash")
+                .context("reading the `contentHash` column")?;
 
             let mut key = String::new();
             for doc in reader.doc_ids_alive() {
@@ -213,6 +317,8 @@ impl TantivyCorpus {
                     );
                 }
                 books.entry(key.clone()).or_default().push(line_id);
+                let hash = content_hashes.entry(key.clone()).or_default();
+                *hash = crate::api::search_engine::combine_fingerprint(*hash, hashes.first(doc));
             }
         }
 
@@ -241,29 +347,37 @@ impl TantivyCorpus {
         }
         ensure_ids_encode_positions(&books)?;
 
-        // Built with a placeholder identity, because deriving `corpus_id` means reading
-        // every line through the same strict reader the build will use — which is a method
-        // on the corpus, not a second way to read a document.
-        let mut corpus = Self {
+        let corpus = Self {
             searcher,
             identity: CorpusIdentity {
-                corpus_id: String::new(),
-                library_version: library_version.into(),
-                tantivy_schema_version: crate::api::search_engine::INDEX_SCHEMA_VERSION,
+                text: TextIdentity::with_line_text_version(
+                    crate::api::search_engine::LINE_TEXT_VERSION,
+                ),
+                library_version,
+                library_release_tag: library_release_tag.into(),
                 document_id_scheme_version: DOCUMENT_ID_SCHEME_VERSION,
             },
             chunking,
             books,
             locations,
-            plan: RefCell::new(None),
+            content_hashes: content_hashes
+                .into_iter()
+                .map(|(book, hash)| (book, hash.unwrap_or(0)))
+                .collect(),
+            plan: Mutex::new(None),
+            library,
         };
-        corpus.identity.corpus_id = compute_corpus_id(&corpus)?;
+        // Every line through the same strict reader the build will use — a method on the
+        // corpus, not a second way to read a document.
+        ensure_every_line_reads(&corpus)?;
 
         log::info!(
-            "Semantic corpus opened over {} live line(s) in {} book(s); corpus_id {}",
+            "Semantic corpus opened over {} live line(s) in {} book(s); library version {}, \
+             line text version {}",
             expected,
             corpus.books.len(),
-            corpus.identity.corpus_id
+            corpus.identity.library_version,
+            corpus.identity.text.line_text_version
         );
 
         Ok(corpus)
@@ -283,9 +397,69 @@ impl TantivyCorpus {
         let Some(location) = self.locations.get(&line_id) else {
             return Ok(None);
         };
-        self.read_at(location.address, line_id)
+        self.read_full(location.address, line_id)
             .map(Some)
             .map_err(|reason| PackError::Corpus { reason })
+    }
+
+    /// [`Self::read_at`], with the text of a library-database line read and verified.
+    fn read_full(&self, address: DocAddress, line_id: u64) -> Result<CorpusLine, String> {
+        let (mut line, library) = self.read_at(address, line_id)?;
+        if let Some(library) = library {
+            let (plain, semantic, notes) = self.library_text(line_id, &library)?;
+            line.text = plain;
+            if self.chunking.embedding_text_version == 4 {
+                line.semantic_text = Some(semantic);
+                line.semantic_notes = notes;
+            }
+        }
+        Ok(line)
+    }
+
+    /// The text of a line the index holds no text for, verified against the index.
+    fn library_text(
+        &self,
+        line_id: u64,
+        at: &LibraryLine,
+    ) -> Result<(String, String, Vec<String>), String> {
+        let library = self.library.as_ref().ok_or_else(|| {
+            format!(
+                "line {line_id} keeps its text in the library database, and this build was \
+                 given none (pass --seforim-db)"
+            )
+        })?;
+        let mut library = library
+            .lock()
+            .map_err(|_| "the library database reader panicked".to_string())?;
+        let lines = library
+            .book(at.book_id)
+            .map_err(|error| {
+                format!("reading line {line_id} from the library database: {error:#}")
+            })?
+            .ok_or_else(|| {
+                format!(
+                    "line {line_id}: book {} is not in the library database",
+                    at.book_id
+                )
+            })?;
+        let (text, check, semantic, notes) = lines
+            .get(at.ordinal as usize)
+            .ok_or_else(|| {
+                format!(
+                    "line {line_id}: book {} has no row {} in the library database",
+                    at.book_id, at.ordinal
+                )
+            })?
+            .clone()
+            .ok_or_else(|| format!("line {line_id}: its library row cannot be decoded"))?;
+        if at.line_check != Some(check) {
+            return Err(format!(
+                "line {line_id}: the library database no longer holds the text this index was \
+                 built from (book {}, row {}); build from the database the index was made with",
+                at.book_id, at.ordinal
+            ));
+        }
+        Ok((text, semantic, notes))
     }
 
     /// Every field of one line, or an explanation of which one the index could not answer.
@@ -296,13 +470,17 @@ impl TantivyCorpus {
     /// the application would filter and group by. A document the index counts but cannot
     /// describe has to stop the build.
     ///
-    /// `contentHash` is the one field where `0` is a real answer — a PDF has no fingerprint
-    /// in the library database — which is exactly why "the column has no value for this
-    /// document" and "the value is zero" must not collapse into each other.
-    fn read_at(&self, address: DocAddress, line_id: u64) -> Result<CorpusLine, String> {
-        let document: TantivyDocument = self
-            .searcher
-            .doc(address)
+    /// `contentHash` is the book's, read where the scan found it: one document of a book
+    /// holds it, and `0` is a real answer — a PDF has no fingerprint in the library database.
+    ///
+    /// A line whose text is in the library database comes back with an empty `text` and
+    /// the [`LibraryLine`] to read it from — see [`Self::library_text`].
+    fn read_at(
+        &self,
+        address: DocAddress,
+        line_id: u64,
+    ) -> Result<(CorpusLine, Option<LibraryLine>), String> {
+        let document: TantivyDocument = crate::doc_store::load_document(&self.searcher, address)
             .map_err(|error| format!("reading line {line_id}: {error}"))?;
         let reader = self.searcher.segment_reader(address.segment_ord);
         let doc = address.doc_id;
@@ -345,7 +523,7 @@ impl TantivyCorpus {
                 .as_bool()
                 .ok_or_else(|| format!("line {line_id} carries a {name} that is not a bool"))
         };
-        // `sectionId`, `lineHash` and `contentHash` are FAST and **not stored**, so they
+        // `sectionId` and `lineHash` are FAST and **not stored**, so they
         // come off the columnar readers rather than out of the document. Reading them from
         // the stored document yields nothing at all — which, defaulted, is a zero in every
         // record of every artifact.
@@ -375,20 +553,84 @@ impl TantivyCorpus {
             ));
         }
 
-        Ok(CorpusLine {
-            source_book_key: text_field("filePath")?,
-            title: text_field("title")?,
-            reference: text_field("reference")?,
-            section_id: column_u64("sectionId")?,
-            segment: stored_u64("segment")?,
-            is_pdf: stored_bool("isPdf")?,
-            line_hash: column_u64("lineHash")?,
-            content_hash: column_u64("contentHash")?,
-            facets: self
-                .read_facets(address)
-                .map_err(|error| format!("reading the facets of line {line_id}: {error}"))?,
-            text: text_field("text")?,
-        })
+        let source_book_key = text_field("filePath")?;
+        let segment = stored_u64("segment")?;
+        // `textStored` is on every document whose text the index keeps; its absence is
+        // what marks a library-database line, never a text to default.
+        let has_stored_text = schema
+            .get_field(crate::api::search_engine::TEXT_STORED_FIELD)
+            .map(|field| document.get_first(field).is_some())
+            .unwrap_or(false);
+        let (text, library) = if has_stored_text {
+            (
+                text_field(crate::api::search_engine::TEXT_STORED_FIELD)?,
+                None,
+            )
+        } else {
+            let book_id =
+                crate::api::search_engine::library_book_id(&source_book_key).ok_or_else(|| {
+                    format!(
+                        "line {line_id} carries no text and its book {source_book_key:?} is \
+                         not a library book"
+                    )
+                })?;
+            (
+                String::new(),
+                Some(LibraryLine {
+                    book_id,
+                    ordinal: segment,
+                    line_check: reader
+                        .fast_fields()
+                        .u64(crate::api::search_engine::LINE_CHECK_FIELD)
+                        .ok()
+                        .and_then(|column| column.first(doc))
+                        .and_then(|check| u32::try_from(check).ok()),
+                }),
+            )
+        };
+
+        let (semantic_text, semantic_notes) = if has_stored_text
+            && self.chunking.embedding_text_version == 4
+        {
+            let notes = schema
+                .get_field(crate::note_spans::FIELD)
+                .ok()
+                .and_then(|field| document.get_first(field))
+                .and_then(|value| value.as_str());
+            let (main, notes) = crate::note_spans::NoteSpans::decode(notes).semantic_parts(&text);
+            (Some(main), notes)
+        } else {
+            (None, Vec::new())
+        };
+
+        let content_hash = self
+            .content_hashes
+            .get(&source_book_key)
+            .copied()
+            .unwrap_or(0);
+        Ok((
+            CorpusLine {
+                source_book_key,
+                title: text_field("title")?,
+                reference: text_field("reference")?,
+                section_id: {
+                    let column = crate::derived_columns::SectionIdColumn::open(reader)
+                        .map_err(|error| format!("reading the sectionId columns: {error}"))?;
+                    exactly_one(column.values_for_doc(doc), "sectionId", line_id)?
+                },
+                segment,
+                is_pdf: stored_bool("isPdf")?,
+                line_hash: column_u64("lineHash")?,
+                content_hash,
+                facets: self
+                    .read_facets(address)
+                    .map_err(|error| format!("reading the facets of line {line_id}: {error}"))?,
+                text,
+                semantic_text,
+                semantic_notes,
+            },
+            library,
+        ))
     }
 
     /// Every facet path on a document, sorted and deduplicated.
@@ -434,13 +676,18 @@ impl CorpusIndex for TantivyCorpus {
             });
         }
 
-        if let Some(cached) = self.plan.borrow().as_ref() {
+        if let Some(cached) = self
+            .plan
+            .lock()
+            .expect("the plan cache is never poisoned")
+            .as_ref()
+        {
             return Ok(cached.clone());
         }
         let ids = BuildPlan::compute(self, &self.chunking, model)?
             .line_ids()
             .clone();
-        *self.plan.borrow_mut() = Some(ids.clone());
+        *self.plan.lock().expect("the plan cache is never poisoned") = Some(ids.clone());
         Ok(ids)
     }
 
@@ -450,6 +697,33 @@ impl CorpusIndex for TantivyCorpus {
 }
 
 impl CorpusBooks for TantivyCorpus {
+    fn book_source_hash(&self, book_key: &str) -> Result<Option<u64>, PackError> {
+        let ids = self.books.get(book_key).ok_or_else(|| PackError::Corpus {
+            reason: format!("no book keyed {book_key:?} in this snapshot"),
+        })?;
+        let columns = self
+            .searcher
+            .segment_readers()
+            .iter()
+            .map(|reader| {
+                reader
+                    .fast_fields()
+                    .u64("textHash")
+                    .map_err(|error| PackError::Corpus {
+                        reason: format!("reading the textHash column: {error}"),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let source = ids.iter().fold(None, |seen, id| {
+            let address = self.locations[id].address;
+            crate::api::search_engine::combine_fingerprint(
+                seen,
+                columns[address.segment_ord as usize].first(address.doc_id),
+            )
+        });
+        Ok(source.filter(|&hash| hash != 0))
+    }
+
     fn book_keys(&self) -> Result<Vec<String>, PackError> {
         Ok(self.books.keys().cloned().collect())
     }
@@ -470,66 +744,36 @@ impl CorpusBooks for TantivyCorpus {
     }
 }
 
-/// A deterministic digest of the corpus this snapshot holds.
+/// Refuse a snapshot holding a line the build could not describe.
 ///
-/// **Every field of every line, not just its text.** `corpus_id` is the *only* thing
-/// standing between an installed artifact and an index that has moved: on a device there is
-/// no join against Tantivy — [`OfficialSemanticIndex::open`] compares identities and then
-/// reads vectors. So anything that changes what a vector means, or what the application
-/// does with the result, has to change this value:
-///
-/// * `text` and `section_id` decide what was embedded — a short line takes its context from
-///   its neighbours *in the same section*, so a re-sectioned book embeds different text.
-/// * `facets` and `is_pdf` are what the sidecar filters on, before any hydration.
-/// * `line_hash` is what `IdenticalText` grouping collapses on, and `section_id` is what
-///   `SameSection` groups by.
-/// * `title` and `reference` are displayed from Tantivy at query time, but they are also
-///   stored in the artifact and compared record by record when it is validated — and "the
-///   build machine would have caught it" is not a guarantee an installation has.
-///
-/// The cost of the wider digest is that re-titling a book invalidates its vectors. That is
-/// the right default: repacking metadata without re-running inference is a future
-/// optimization, and silently accepting stale metadata is not.
-///
-/// Every field is length-prefixed through the canonical JSON of [`CorpusLine`], so no two
-/// different corpora serialize to the same bytes by moving a boundary.
-fn compute_corpus_id(corpus: &TantivyCorpus) -> Result<String> {
-    // Ascending id globally, so the value does not depend on how segments are laid out or
-    // on the order books happen to be enumerated in.
+/// **Every field of every line, before anything else reads one.** A document the index
+/// counts but cannot describe — a field missing, or doubled — would otherwise be found
+/// part-way through a build, after the plan was made from the lines read before it; read
+/// here, the corpus refuses to exist instead, and names the line.
+fn ensure_every_line_reads(corpus: &TantivyCorpus) -> Result<()> {
     let mut ordered: Vec<u64> = corpus.locations.keys().copied().collect();
     ordered.sort_unstable();
 
-    let mut hasher = Sha256::new();
-    hasher.update(CORPUS_ID_VERSION.to_le_bytes());
-    hasher.update((ordered.len() as u64).to_le_bytes());
-
-    for line_id in ordered {
-        let address = corpus.locations[&line_id].address;
-        let line = corpus
-            .read_at(address, line_id)
-            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
-        feed_line(&mut hasher, line_id, &line)?;
+    // In parallel: the cost is Tantivy's stored fields — a block decompression and a
+    // struct built per line, six million times — and nothing depends on their order. In
+    // windows of ascending ids, so a refusal stops the read close to where it was found.
+    const WINDOW: usize = 8192;
+    for window in ordered.chunks(WINDOW) {
+        window.par_iter().try_for_each(|&line_id| {
+            let address = corpus.locations[&line_id].address;
+            corpus
+                .read_full(address, line_id)
+                .map(drop)
+                .map_err(|reason| anyhow::anyhow!("{reason}"))
+        })?;
     }
-
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-/// One line's contribution to the digest: its id, and the canonical JSON of everything the
-/// corpus says about it.
-///
-/// Serde emits a struct's fields in declaration order, so this is stable for a given
-/// [`CorpusLine`] — and a field *added* to that struct changes every `corpus_id`, which is
-/// correct: a field worth storing in an artifact is a field worth invalidating one over.
-fn feed_line(hasher: &mut Sha256, line_id: u64, line: &CorpusLine) -> Result<()> {
-    let canonical = serde_json::to_vec(line)?;
-    hasher.update(line_id.to_le_bytes());
-    hasher.update((canonical.len() as u64).to_le_bytes());
-    hasher.update(&canonical);
     Ok(())
 }
 
 /// Refuse an index this build does not read, before anything opens it.
-fn ensure_compatible(compatibility: &crate::api::search_engine::IndexCompatibility) -> Result<()> {
+pub(crate) fn ensure_compatible(
+    compatibility: &crate::api::search_engine::IndexCompatibility,
+) -> Result<()> {
     if compatibility.compatible {
         return Ok(());
     }
@@ -579,14 +823,13 @@ fn ensure_ids_encode_positions(books: &BTreeMap<String, Vec<u64>>) -> Result<()>
     let mut owner: HashMap<u32, &str> = HashMap::new();
     for (book_key, lines) in books {
         let high = (lines[0] >> 32) as u32;
-        // Scheme 1 composes the high half as `catalogue_order + 1`, so zero is not a
-        // catalogue position at all — it is what a raw ordinal looks like when nothing
-        // composed it, and `line_id = 1` would otherwise be accepted and stamped as
-        // scheme 1.
+        // Scheme 1 composes the high half as the book's number, never zero: zero is what a
+        // raw ordinal looks like when nothing composed it, and `line_id = 1` would otherwise
+        // be accepted and stamped as scheme 1.
         if high == 0 {
             anyhow::bail!(
                 "book {book_key:?} holds line {} with an id prefix of 0, and prefixes are \
-                 catalogue_order + 1 under document_id_scheme_version \
+                 book numbers, never 0, under document_id_scheme_version \
                  {DOCUMENT_ID_SCHEME_VERSION}",
                 lines[0]
             );
@@ -615,8 +858,8 @@ fn ensure_ids_encode_positions(books: &BTreeMap<String, Vec<u64>>) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::search_engine::SearchEngine;
-    use otzaria_semantic_search::semantic::versioning::ModelIdentity;
+    use crate::api::search_engine::{SearchEngine, TextStorage};
+    use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage};
     use tempfile::TempDir;
 
     const GENESIS: &str = "/books/genesis.txt";
@@ -633,7 +876,7 @@ mod tests {
     fn engine_with_books(dir: &TempDir) -> SearchEngine {
         let mut engine = SearchEngine::new(dir.path().to_str().unwrap());
         engine
-            .add_text_book(
+            .add_text_book_placed(
                 "בראשית".to_string(),
                 "/מקרא/תורה".to_string(),
                 GENESIS.to_string(),
@@ -641,10 +884,12 @@ mod tests {
                 0,
                 GENESIS_TEXT.to_string(),
                 Some(vec!["/era/תנך".to_string()]),
+                TextStorage::InIndex,
+                None,
             )
             .unwrap();
         engine
-            .add_text_book(
+            .add_text_book_placed(
                 "משנה ברכות".to_string(),
                 "/משנה/זרעים".to_string(),
                 BERACHOT.to_string(),
@@ -652,29 +897,44 @@ mod tests {
                 0,
                 BERACHOT_TEXT.to_string(),
                 None,
+                TextStorage::InIndex,
+                None,
             )
             .unwrap();
         engine.commit().unwrap();
         engine
     }
 
+    /// The library edition the fixture's index is labelled with.
+    const LIBRARY_VERSION: u32 = 30;
+    const LIBRARY_RELEASE_TAG: &str = "v30-20261001000000";
+
     fn corpus(engine: &SearchEngine) -> TantivyCorpus {
-        TantivyCorpus::from_engine(engine, "otzaria-library-2026-08", ChunkerConfig::default())
-            .unwrap()
+        TantivyCorpus::from_engine(
+            engine,
+            None,
+            LIBRARY_VERSION,
+            LIBRARY_RELEASE_TAG,
+            ChunkerConfig::default(),
+        )
+        .unwrap()
     }
 
     fn model_for(chunking: &ChunkerConfig) -> ModelIdentity {
         ModelIdentity {
-            model_id: "EMD123/Otzaria-Embedding-V1-Flash-0.6B".to_string(),
-            model_checksum: "ab".repeat(32),
-            model_quantization: "Q4_K_M".to_string(),
-            embedding_backend: "mock-hash-v1".to_string(),
+            family_id: "test-mock@0000000".to_string(),
+            tokenizer_checksum: "cd".repeat(32),
             embedding_dim: 64,
-            pooling: "last-token".to_string(),
+            pooling: "in-graph".to_string(),
             max_tokens: 512,
+            query_max_tokens: None,
             embedding_text_version: chunking.embedding_text_version,
             normalization_version: 1,
             chunking_identity: chunking.identity(),
+            query_packages: vec![ModelPackage {
+                checksum: "ab".repeat(32),
+                quantization: "int8".to_string(),
+            }],
         }
     }
 
@@ -710,6 +970,12 @@ mod tests {
         assert_ne!(
             line.content_hash, 0,
             "contentHash is FAST-only and must be read columnar"
+        );
+        let second = corpus.book_line_ids(GENESIS).unwrap()[1];
+        assert_eq!(
+            corpus.line(second).unwrap().unwrap().content_hash,
+            line.content_hash,
+            "every line carries its book's contentHash, which one document holds"
         );
         assert_eq!(
             line.facets,
@@ -751,18 +1017,17 @@ mod tests {
         ));
     }
 
-    /// The identity a build records has to name the documents it actually read. Held for
-    /// the whole build, so an index that moves under it changes nothing this build sees.
+    /// A build reads the documents of one snapshot. Held for the whole build, so an index
+    /// that moves under it changes nothing this build sees.
     #[test]
     fn the_snapshot_does_not_move_when_the_index_does() {
         let dir = TempDir::new().unwrap();
         let mut engine = engine_with_books(&dir);
         let snapshot = corpus(&engine);
-        let before = snapshot.identity().unwrap();
         let count_before = snapshot.line_count();
 
         engine
-            .add_text_book(
+            .add_text_book_placed(
                 "ספר נוסף".to_string(),
                 "/מקרא/נביאים".to_string(),
                 "/books/joshua.txt".to_string(),
@@ -770,13 +1035,14 @@ mod tests {
                 0,
                 "ויהי אחרי מות משה עבד יהוה".to_string(),
                 None,
+                TextStorage::InIndex,
+                None,
             )
             .unwrap();
         engine.commit().unwrap();
 
         assert_eq!(snapshot.line_count(), count_before);
         assert_eq!(snapshot.book_count(), 2);
-        assert_eq!(snapshot.identity().unwrap(), before);
 
         // And the same engine, asked again, sees the commit — so the snapshot above is a
         // property of the corpus rather than of a reader that never reloads.
@@ -801,128 +1067,6 @@ mod tests {
             !corpus.book_keys().unwrap().contains(&BERACHOT.to_string()),
             "a book with no live line is not a book"
         );
-    }
-
-    /// **Every field of a line reaches the digest**, and a field added to `CorpusLine`
-    /// reaches it without anyone remembering to add it here.
-    ///
-    /// Driven off the *serialized* line rather than a hand-written list, for the same reason
-    /// the identity fields are: a list can be forgotten. On a device there is no join
-    /// against Tantivy — the installation compares `CorpusIdentity` and then reads vectors —
-    /// so a field left out of this digest is a field an index can change under a shipped
-    /// artifact with nothing anywhere noticing. `section_id` decides what a short line
-    /// embeds; `facets` and `is_pdf` are filtered on before hydration; `line_hash` and
-    /// `section_id` are what grouping collapses on.
-    #[test]
-    fn every_field_of_a_line_reaches_the_digest() {
-        let dir = TempDir::new().unwrap();
-        let engine = engine_with_books(&dir);
-        let corpus = corpus(&engine);
-        let line_id = corpus.book_line_ids(GENESIS).unwrap()[0];
-        let line = corpus.line(line_id).unwrap().unwrap();
-
-        let digest_of = |line: &CorpusLine| {
-            let mut hasher = Sha256::new();
-            feed_line(&mut hasher, line_id, line).unwrap();
-            format!("{:x}", hasher.finalize())
-        };
-        let baseline = digest_of(&line);
-        assert_eq!(
-            baseline,
-            digest_of(&line),
-            "the digest is a function of the line"
-        );
-
-        let serialized: serde_json::Map<String, serde_json::Value> =
-            match serde_json::to_value(&line).unwrap() {
-                serde_json::Value::Object(map) => map,
-                other => panic!("a corpus line serializes to an object, got {other:?}"),
-            };
-        assert!(!serialized.is_empty());
-
-        for (field, value) in &serialized {
-            let mut changed = serialized.clone();
-            changed.insert(field.clone(), disturb(value));
-            let changed: CorpusLine =
-                serde_json::from_value(serde_json::Value::Object(changed)).unwrap();
-            assert_ne!(
-                digest_of(&changed),
-                baseline,
-                "changing {field} must change corpus_id: nothing on a device would catch it"
-            );
-        }
-
-        // The id itself, which is not part of the serialized line.
-        let mut hasher = Sha256::new();
-        feed_line(&mut hasher, line_id + 1, &line).unwrap();
-        assert_ne!(format!("{:x}", hasher.finalize()), baseline);
-    }
-
-    /// Produce a different value of the same JSON type.
-    fn disturb(value: &serde_json::Value) -> serde_json::Value {
-        use serde_json::Value;
-        match value {
-            Value::String(text) => Value::String(format!("{text}!")),
-            Value::Bool(flag) => Value::Bool(!flag),
-            Value::Number(number) => {
-                Value::Number(serde_json::Number::from(number.as_u64().unwrap_or(0) + 1))
-            }
-            Value::Array(items) => {
-                let mut items = items.clone();
-                items.push(Value::String("/disturbed".to_string()));
-                Value::Array(items)
-            }
-            other => panic!("no disturbance defined for {other:?}"),
-        }
-    }
-
-    /// `corpus_id` is a property of the corpus, not of a run: the same library built twice
-    /// produces the same value, and a word changed in one line does not.
-    #[test]
-    fn the_corpus_id_is_reproducible_and_moves_with_the_documents() {
-        let first = TempDir::new().unwrap();
-        let baseline = corpus(&engine_with_books(&first))
-            .identity()
-            .unwrap()
-            .corpus_id;
-
-        let repeat = TempDir::new().unwrap();
-        assert_eq!(
-            corpus(&engine_with_books(&repeat))
-                .identity()
-                .unwrap()
-                .corpus_id,
-            baseline
-        );
-
-        // Through the index this time rather than through a synthesized line: a facet added
-        // to a book changes what the sidecar filters on, and must invalidate its vectors.
-        let refaceted = TempDir::new().unwrap();
-        let mut engine = SearchEngine::new(refaceted.path().to_str().unwrap());
-        engine
-            .add_text_book(
-                "בראשית".to_string(),
-                "/מקרא/תורה".to_string(),
-                GENESIS.to_string(),
-                0,
-                0,
-                GENESIS_TEXT.to_string(),
-                Some(vec!["/era/תנך".to_string(), "/author/משה".to_string()]),
-            )
-            .unwrap();
-        engine
-            .add_text_book(
-                "משנה ברכות".to_string(),
-                "/משנה/זרעים".to_string(),
-                BERACHOT.to_string(),
-                1,
-                0,
-                BERACHOT_TEXT.to_string(),
-                None,
-            )
-            .unwrap();
-        engine.commit().unwrap();
-        assert_ne!(corpus(&engine).identity().unwrap().corpus_id, baseline);
     }
 
     /// Coverage is the recipe applied to the corpus — not every document in the index, and
@@ -1011,6 +1155,7 @@ mod tests {
         let mut writer = index.writer(50_000_000).unwrap();
         let mut maimed = TantivyDocument::new();
         maimed.add_text(field("text"), "שורה ארוכה דיה כדי לעמוד בפני עצמה");
+        maimed.add_text(field("textStored"), "שורה ארוכה דיה כדי לעמוד בפני עצמה");
         maimed.add_text(field("reference"), "ref");
         maimed.add_text(field("title"), "משנה ברכות");
         maimed.add_text(field("filePath"), BERACHOT);
@@ -1018,7 +1163,7 @@ mod tests {
         maimed.add_u64(field("segment"), 1);
         // Everything else present, so the refusal below can only be about the one field
         // that is not — otherwise this would pass for the wrong reason.
-        for name in ["sectionId", "lineHash", "contentHash", "generationSort"] {
+        for name in ["sectionOffset", "lineHash", "contentHash", "metadataHash"] {
             maimed.add_u64(field(name), 1);
         }
         // `isPdf` deliberately absent. Defaulted it would read as `false` — a filterable
@@ -1032,10 +1177,10 @@ mod tests {
         drop(writer);
 
         let engine = SearchEngine::new(dir.path().to_str().unwrap());
-        // Refused at `open`, not at the line: deriving `corpus_id` reads every document
-        // through the same strict reader, so a corpus that cannot describe itself never
-        // becomes one a build can start from. The document is counted by `num_docs`, so
-        // the enumeration cross-check agrees with it and would never have seen it.
+        // Refused at `open`, not at the line: opening reads every document through the
+        // same strict reader, so a corpus that cannot describe itself never becomes one a
+        // build can start from. The document is counted by `num_docs`, so the enumeration
+        // cross-check agrees with it and would never have seen it.
         let error = expect_refusal(&engine, "a document with no isPdf must be refused");
         assert!(
             error.contains("isPdf") && error.contains(&maimed_id.to_string()),
@@ -1053,7 +1198,7 @@ mod tests {
     fn a_document_with_two_values_in_a_single_valued_field_is_refused() {
         use tantivy::{Index, TantivyDocument};
 
-        for (field_name, expected) in [("id", "id"), ("sectionId", "sectionId")] {
+        for (field_name, expected) in [("id", "id"), ("sectionOffset", "sectionId")] {
             let dir = TempDir::new().unwrap();
             let engine = engine_with_books(&dir);
             let next_id = corpus(&engine).book_line_ids(BERACHOT).unwrap()[0] + 1;
@@ -1074,13 +1219,14 @@ mod tests {
             let mut writer = index.writer(50_000_000).unwrap();
             let mut doubled = TantivyDocument::new();
             doubled.add_text(field("text"), "שורה ארוכה דיה כדי לעמוד בפני עצמה");
+            doubled.add_text(field("textStored"), "שורה ארוכה דיה כדי לעמוד בפני עצמה");
             doubled.add_text(field("reference"), "ref");
             doubled.add_text(field("title"), "משנה ברכות");
             doubled.add_text(field("filePath"), BERACHOT);
             doubled.add_bool(field("isPdf"), false);
             doubled.add_u64(field("id"), next_id);
             doubled.add_u64(field("segment"), 1);
-            for name in ["sectionId", "lineHash", "contentHash", "generationSort"] {
+            for name in ["sectionOffset", "lineHash", "contentHash", "metadataHash"] {
                 doubled.add_u64(field(name), 1);
             }
             // The second value, on the field under test.
@@ -1102,53 +1248,38 @@ mod tests {
         }
     }
 
-    /// The one catalogue position that cannot form an id is refused where the id is formed.
-    ///
-    /// `(u32::MAX + 1) << 32` overflows a `u64` and wraps to a base of zero in release —
-    /// which the corpus would then refuse as "no catalogue prefix", for a whole index,
-    /// blaming the reader for something the writer did.
+    /// The one book number that cannot form an id is never handed out: the engine refuses
+    /// the book where the id is composed, instead of the corpus refusing a whole index.
     #[test]
-    fn the_last_catalogue_position_is_refused_where_the_id_is_composed() {
+    fn the_last_book_number_is_refused_where_the_id_is_composed() {
         let dir = TempDir::new().unwrap();
         let mut engine = SearchEngine::new(dir.path().to_str().unwrap());
+        engine.force_book_number_for_tests(BERACHOT, u32::MAX - 1);
         let refused = engine.add_text_book(
             "ספר אחרון".to_string(),
             "/מקרא".to_string(),
             GENESIS.to_string(),
-            u32::MAX,
-            0,
             "שורה ארוכה דיה לעמוד בפני עצמה".to_string(),
             None,
+            TextStorage::InIndex,
+            None,
+            None,
         );
-        let error = refused.expect_err("the last catalogue position cannot form an id");
-        assert!(format!("{error}").contains("overflows u64"), "{error}");
+        let error = refused.expect_err("the last book number cannot form an id");
+        assert!(format!("{error}").contains("handed out"), "{error}");
     }
 
-    /// Scheme 1 composes the high half as `catalogue_order + 1`, so a prefix of zero is not
-    /// a catalogue position — it is what a bare ordinal looks like when nothing composed
-    /// it. `line_id = 1` would otherwise be accepted and stamped as scheme 1.
+    /// Scheme 1 composes the high half as the book's number, which is never 0, so a prefix of
+    /// zero is what a bare ordinal looks like when nothing composed it. `line_id = 1` would
+    /// otherwise be accepted and stamped as scheme 1.
     #[test]
     fn an_id_with_no_catalogue_prefix_is_refused() {
         let dir = TempDir::new().unwrap();
         let mut engine = SearchEngine::new(dir.path().to_str().unwrap());
-        engine
-            .add_document(
-                1,
-                "t",
-                "r",
-                "/root",
-                "שורה ארוכה דיה לעמוד בפני עצמה",
-                0,
-                false,
-                GENESIS,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+        engine.add_raw_document_for_tests(1, GENESIS, "שורה ארוכה דיה לעמוד בפני עצמה");
         engine.commit().unwrap();
 
-        let error = expect_refusal(&engine, "an id with no catalogue prefix must be refused");
+        let error = expect_refusal(&engine, "an id with no book prefix must be refused");
         assert!(error.contains("id prefix of 0"), "{error}");
     }
 
@@ -1156,14 +1287,20 @@ mod tests {
     /// one just so `expect_err` compiles would put a `Searcher` and a book map in a panic
     /// message.
     fn expect_refusal(engine: &SearchEngine, what: &str) -> String {
-        match TantivyCorpus::from_engine(engine, "v", ChunkerConfig::default()) {
+        match TantivyCorpus::from_engine(
+            engine,
+            None,
+            LIBRARY_VERSION,
+            LIBRARY_RELEASE_TAG,
+            ChunkerConfig::default(),
+        ) {
             Err(error) => format!("{error}"),
             Ok(_) => panic!("{what}"),
         }
     }
 
     /// The ordering this adapter performs is only correct because the ids encode a
-    /// position — and the public `add_document` accepts any `u64` at all.
+    /// position — and an index written by another build may hold any `u64` at all.
     ///
     /// Without this check a caller could hand the engine ids from another scheme (or none),
     /// and a build would sort a book's lines into an order nobody chose, hand the chunker
@@ -1176,21 +1313,7 @@ mod tests {
         let shared = TempDir::new().unwrap();
         let mut engine = SearchEngine::new(shared.path().to_str().unwrap());
         for (id, path) in [(1u64 << 32 | 1, GENESIS), (1u64 << 32 | 2, BERACHOT)] {
-            engine
-                .add_document(
-                    id,
-                    "t",
-                    "r",
-                    "/root",
-                    "שורה ארוכה דיה לעמוד בפני עצמה",
-                    0,
-                    false,
-                    path,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
+            engine.add_raw_document_for_tests(id, path, "שורה ארוכה דיה לעמוד בפני עצמה");
         }
         engine.commit().unwrap();
         let error = expect_refusal(&engine, "two books cannot share an id prefix");
@@ -1201,21 +1324,7 @@ mod tests {
         let mixed = TempDir::new().unwrap();
         let mut engine = SearchEngine::new(mixed.path().to_str().unwrap());
         for id in [1u64 << 32 | 1, 2u64 << 32 | 1] {
-            engine
-                .add_document(
-                    id,
-                    "t",
-                    "r",
-                    "/root",
-                    "שורה ארוכה דיה לעמוד בפני עצמה",
-                    0,
-                    false,
-                    GENESIS,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
+            engine.add_raw_document_for_tests(id, GENESIS, "שורה ארוכה דיה לעמוד בפני עצמה");
         }
         engine.commit().unwrap();
         let error = expect_refusal(&engine, "a book's ids must share one prefix");
@@ -1224,21 +1333,7 @@ mod tests {
         // Position zero: ids are 1-based, so a zero low half is not a position at all.
         let zero = TempDir::new().unwrap();
         let mut engine = SearchEngine::new(zero.path().to_str().unwrap());
-        engine
-            .add_document(
-                1u64 << 32,
-                "t",
-                "r",
-                "/root",
-                "שורה ארוכה דיה לעמוד בפני עצמה",
-                0,
-                false,
-                GENESIS,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+        engine.add_raw_document_for_tests(1u64 << 32, GENESIS, "שורה ארוכה דיה לעמוד בפני עצמה");
         engine.commit().unwrap();
         let error = expect_refusal(&engine, "position 0 does not exist under scheme 1");
         assert!(error.contains("position 0"), "{error}");
@@ -1261,33 +1356,51 @@ mod tests {
         assert!(!corpus.book_line_ids(GENESIS).unwrap().contains(&middle));
     }
 
-    /// **S4b's acceptance gate, without Dart:** a Tantivy index and a model in, a full
-    /// semantic artifact out, verified against that same index.
+    /// **The build's acceptance gate, without Dart:** a Tantivy index and a model in, a
+    /// base package out, which installs into a vector set against its published digest.
     ///
-    /// Everything before this ran the builder against a transcription of an index. This is
-    /// the index — the recipe applied to real documents, the identity taken off the
-    /// snapshot, and every record joined back to the corpus that produced it. The backend
-    /// is the deterministic stand-in, so the vectors mean nothing; what is under test is
-    /// the join, the coverage and the identity, none of which depend on that.
+    /// The recipe applied to real documents, the identity taken off the snapshot, and one
+    /// slot per embedded text. The backend is the deterministic stand-in, so the vectors mean
+    /// nothing; what is under test is the plan, the counts and the identity, none of which
+    /// depend on that.
+    ///
+    /// Gated like `tests/build_semantic_artifact.rs`, and for its reasons: the stand-in and
+    /// its stub ONNX package exist only with `semantic-mock`, and `semantic-onnx` would take
+    /// the stub ahead of the stand-in and fail to load it.
+    #[cfg(all(feature = "semantic-mock", not(feature = "semantic-onnx")))]
     #[test]
-    fn a_tantivy_index_and_a_model_produce_an_artifact_that_verifies() {
-        use otzaria_semantic_search::distribution::builder::{build, BuildRequest};
-        use otzaria_semantic_search::distribution::packer::validate_artifact;
-        use otzaria_semantic_search::semantic::embedding::{mock, validate_and_checksum_gguf};
+    fn a_tantivy_index_and_a_model_produce_a_package_that_installs() {
+        use otzaria_semantic_search::cancellation::CancellationToken;
+        use otzaria_semantic_search::distribution::builder::{
+            build, BuildRequest, RELEASE_MANIFEST_FILENAME, SEGMENT_FILENAME,
+        };
+        use otzaria_semantic_search::semantic::embedding::mock;
+        use otzaria_semantic_search::semantic::model_package::validate_onnx_package;
+        use otzaria_semantic_search::semantic::official_index::readable_store_identity;
+        use otzaria_semantic_search::semantic::segment_set::{
+            install_package, InstallExpectation, InstallSource,
+        };
+        use otzaria_semantic_search::semantic::versioning::IndexVersion;
 
         let dir = TempDir::new().unwrap();
         let engine = engine_with_books(&dir);
         let corpus = corpus(&engine);
         let chunking = ChunkerConfig::default();
 
-        let model_file = dir.path().join("model.gguf");
-        mock::write_stub_gguf(&model_file, 3).unwrap();
+        let model_file = mock::write_stub_onnx_package(&dir.path().join("model"));
         let model = ModelIdentity {
-            model_checksum: validate_and_checksum_gguf(&model_file).unwrap(),
+            tokenizer_checksum: mock::stub_tokenizer_checksum(),
+            query_packages: vec![ModelPackage {
+                checksum: validate_onnx_package(&model_file)
+                    .unwrap()
+                    .checksum()
+                    .to_string(),
+                quantization: "int8".to_string(),
+            }],
             ..model_for(&chunking)
         };
 
-        let out = dir.path().join("artifact");
+        let out = dir.path().join("package");
         let report = build(
             BuildRequest {
                 output_path: out.clone(),
@@ -1295,49 +1408,138 @@ mod tests {
                 model: model.clone(),
                 chunking,
                 created_at: "2026-08-09T00:00:00Z".to_string(),
-                collection_name: "chunks".to_string(),
                 batch_size: 2,
+                codec: Default::default(),
                 // The stand-in's vectors carry no meaning; saying so is what keeps the
                 // refusal the default for everything that ships.
                 allow_non_semantic_backend: true,
             },
             &corpus,
         )
-        .expect("a Tantivy corpus builds an artifact");
+        .expect("a Tantivy corpus builds a package");
 
         assert_eq!(
-            report.vector_count, 4,
+            report.planned_lines, 4,
             "five live lines, and the recipe skips the one below min_embeddable_chars"
         );
-        assert_eq!(report.book_count, 2);
-        assert_eq!(report.identity.corpus, corpus.identity().unwrap());
-
-        // Verified again from the outside, against the same snapshot: the ids cover the
-        // recipe exactly, and every stored record still agrees with the index field by
-        // field.
+        assert_eq!(report.manifest.counts.slots, 4);
+        assert_eq!(report.manifest.counts.books, 2);
         assert_eq!(
-            validate_artifact(&out, &model, &corpus).unwrap().digest,
-            report.digest
+            report.manifest.identity.text,
+            corpus.identity().unwrap().text
         );
+        assert_eq!(report.manifest.to_library_version, LIBRARY_VERSION);
+
+        // Installed from the outside, as a device installs it: against the digest the
+        // build announced, and an installation of this line recipe and this model.
+        let manifest_json = std::fs::read_to_string(out.join(RELEASE_MANIFEST_FILENAME)).unwrap();
+        let applied = install_package(
+            &dir.path().join("vectors"),
+            &InstallSource {
+                segment: &out.join(SEGMENT_FILENAME),
+                manifest_json: &manifest_json,
+            },
+            &InstallExpectation {
+                identity: IndexVersion {
+                    text: corpus.identity().unwrap().text,
+                    model,
+                    store: readable_store_identity(),
+                },
+                published_manifest_sha256: Some(report.manifest_sha256.clone()),
+            },
+            &CancellationToken::new(),
+        )
+        .expect("the package installs against its published digest");
+        assert_eq!(applied.slots_added, 4);
+        assert_eq!(applied.library_version, LIBRARY_VERSION);
     }
 
-    /// The identity fields this side owns are read, not typed in beside the vectors.
+    /// The identity fields this side owns are this build's, not typed in beside the
+    /// vectors: the line recipe the index was written by, the key function the sidecar
+    /// implements and the id scheme; the edition is the one the build was told.
     #[test]
     fn the_identity_comes_from_the_index_and_this_build() {
         let dir = TempDir::new().unwrap();
         let engine = engine_with_books(&dir);
         let identity = corpus(&engine).identity().unwrap();
 
-        assert_eq!(identity.library_version, "otzaria-library-2026-08");
         assert_eq!(
-            identity.tantivy_schema_version,
-            crate::api::search_engine::INDEX_SCHEMA_VERSION
+            identity.text,
+            TextIdentity {
+                line_text_version: crate::api::search_engine::LINE_TEXT_VERSION,
+                key_version: otzaria_semantic_search::semantic::chunk_key::KEY_VERSION,
+            }
         );
+        assert_eq!(identity.library_version, LIBRARY_VERSION);
+        assert_eq!(identity.library_release_tag, LIBRARY_RELEASE_TAG);
         assert_eq!(
             identity.document_id_scheme_version,
             DOCUMENT_ID_SCHEME_VERSION
         );
-        assert_eq!(identity.corpus_id.len(), 64);
-        assert!(identity.corpus_id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// A build over an index that keeps official text in the library database reads
+    /// exactly the corpus an index that stored the text would: same lines, same identity.
+    #[test]
+    fn library_text_builds_the_same_corpus_as_stored_text() {
+        use crate::external_text_tests as fixture;
+        let _guard = crate::line_source::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("seforim.db");
+        let books = fixture::books();
+        fixture::write_library(&db, &books, true);
+        // Indexing checks LibraryDb books against the configured source.
+        crate::line_source::reset_for_tests();
+        crate::line_source::configure(db.to_str().unwrap()).unwrap();
+        let (stored_dir, external_dir) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&stored_dir).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+        let stored =
+            fixture::index_library_books_committed(&stored_dir, &books, TextStorage::InIndex);
+        let external =
+            fixture::index_library_books_committed(&external_dir, &books, TextStorage::LibraryDb);
+
+        let open = |engine: &SearchEngine, db: Option<&Path>| {
+            TantivyCorpus::from_engine(
+                engine,
+                db,
+                LIBRARY_VERSION,
+                LIBRARY_RELEASE_TAG,
+                ChunkerConfig::default(),
+            )
+        };
+        let a = open(&stored, None).unwrap();
+        let b = open(&external, Some(&db)).unwrap();
+        assert_eq!(a.identity().unwrap(), b.identity().unwrap());
+        assert_eq!(a.line_count(), b.line_count());
+        for key in a.book_keys().unwrap() {
+            let ids = a.book_line_ids(&key).unwrap();
+            assert_eq!(ids, b.book_line_ids(&key).unwrap());
+            for id in ids {
+                let (x, y) = (a.line(id).unwrap().unwrap(), b.line(id).unwrap().unwrap());
+                assert_eq!(
+                    serde_json::to_value(&x).unwrap(),
+                    serde_json::to_value(&y).unwrap()
+                );
+            }
+        }
+
+        // No database: refused, naming the flag.
+        let err = open(&external, None).err().unwrap();
+        assert!(format!("{err:#}").contains("--seforim-db"), "{err:#}");
+
+        // A database the index was not built from: refused, never re-labelled.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE line_content SET content = 'שורה אחרת לגמרי מאשר באינדקס' WHERE id =              (SELECT id FROM line WHERE bookId = 3 AND lineIndex = 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let err = open(&external, Some(&db)).err().unwrap();
+        assert!(format!("{err:#}").contains("no longer holds"), "{err:#}");
+        crate::line_source::reset_for_tests();
     }
 }

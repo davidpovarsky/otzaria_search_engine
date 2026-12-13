@@ -1,47 +1,25 @@
-//! Display-highlight pattern generation for the Otzaria app.
+//! Display-highlight patterns and a prepared bounded matcher.
 //!
-//! While [`crate::hebrew_query`] builds tantivy-fst regex terms that match
-//! *index terms* (nikud-free, lowercased), this module builds regex patterns
-//! that match the *displayed text* of an open book — which still contains
-//! nikud, cantillation marks, and HTML tags. The Dart layer compiles the
-//! returned pattern strings with `RegExp(pattern, caseSensitive: false)` and
-//! applies them; it performs no pattern construction of its own.
+//! Display word patterns tolerate nikud and quote forms. The prepared matcher
+//! normalizes displayed HTML with source offsets, uses the index tokenizer,
+//! and resolves phrase gaps with dynamic programming. It compiles each word
+//! once; no full-phrase backtracking regex runs in the rendering isolate.
 //!
-//! # Regex dialect
-//!
-//! The output targets Dart's `RegExp` (ECMAScript syntax): non-capturing
-//! groups `(?:…)`, bounded quantifiers `{0,n}`, `\s`/`\S` classes, and
-//! `\uXXXX` escapes. Nothing here is compiled by tantivy-fst.
-//!
-//! # Matching semantics (parity with the historical Dart `highLight`)
-//!
-//! * Every Hebrew base letter in a query word may be followed by attached
-//!   nikud/cantillation marks in the text ([`ATTACHED_MARKS_CLASS`]).
-//! * A trailing geresh matches both the ASCII and the Hebrew form.
-//! * Words are joined by [`WORD_SEPARATOR`], optionally allowing up to the
-//!   configured spacing count of intermediate words ([`INTERMEDIATE_WORD`])
-//!   between adjacent query words. Both are built from the three disjoint
-//!   classes below, which are derived from the tokeniser's own predicates —
-//!   so gap counting follows the index token-for-token in every case those
-//!   predicates decide. Two known gaps remain, because the tokeniser looks at
-//!   *sequences* while a character class cannot: a run of two or more
-//!   gershayim breaks a token in the index (`רמב""ם` is two tokens) but counts
-//!   as one word here, and characters outside [`SEPARATOR_DOMAIN`] default to
-//!   word content.
-//! * A word with a morphological option (prefixes/suffixes/partial) keeps the
-//!   plain root pattern but is flagged as not eligible for the word-boundary
-//!   check, so the root may highlight inside a longer inflected word.
-//! * כתיב מלא/חסר fans each word (and its alternatives) into spelling
-//!   variants, capped at [`hebrew_query`]'s spelling budget — unlike the old
-//!   Dart code, the 2^n fan-out is bounded.
+//! `combined_pattern` remains compatible for a single word. For multiple words
+//! it is the ECMAScript never-match sentinel `(?!)`; callers must use `matcher`.
+//! Morphological bounds belong to each normalized spelling/alternative branch,
+//! rather than the typed word's length. A waived boundary lets a word carry
+//! its own affixes — at the phrase's outer endpoints as inside it. A caller
+//! waiving a plain word's boundary gets the root anywhere in its token.
 
 use std::collections::{HashMap, HashSet};
 
 use once_cell::sync::Lazy;
 
 use crate::hebrew_query::{
-    aramaic_root_variants, generate_spelling_variations, is_word_mark, normalize_for_index,
-    split_query_words, word_flags_at, WordFlags, BREAKING_TAG_NAMES, MAX_SPELLING_BRANCHES,
+    affix_arms, aramaic_root_variants, generate_spelling_variations, is_word_mark,
+    normalize_for_index, split_query_words, word_flags_at, WordFlags, BREAKING_TAG_NAMES,
+    MAX_SPELLING_BRANCHES, SCRIPT_TAG_NAMES,
 };
 use crate::hebrew_tokenizer::continues_token;
 
@@ -49,7 +27,7 @@ use crate::hebrew_tokenizer::continues_token;
 
 /// Everything the Dart layer needs to highlight matches in displayed text.
 pub struct DisplayHighlight {
-    /// One regex matching the full query phrase (all words + separators).
+    /// Single-word compatibility pattern, or `(?!)` for multiple words.
     pub combined_pattern: String,
     /// Per-word regex (alternation-wrapped when a word has several branches),
     /// used to locate each word's sub-range inside a combined match.
@@ -57,6 +35,7 @@ pub struct DisplayHighlight {
     /// `true` when the word carries no morphological expansion option and the
     /// UI may therefore require token boundaries around its match.
     pub word_boundary_eligible: Vec<bool>,
+    pub matcher: crate::highlight_matcher::PreparedHighlightMatcher,
 }
 
 // ── Pattern fragments (Dart-RegExp dialect) ────────────────────────────────
@@ -142,6 +121,7 @@ fn escape_in_class(code: u32) -> String {
 /// * [SOFT_CHAR_CLASS] — סימן צמוד, פיסוק שקוף או גרש/גרשיים: ממשיך טוקן
 ///   אך לעולם אינו פותח אותו.
 /// * [BREAK_CHAR_CLASS] — כל השאר: שובר טוקן.
+#[cfg(test)]
 static ALNUM_CLASS: Lazy<String> =
     Lazy::new(|| format!("[^{}]", class_body_excluding(is_alnum_char)));
 
@@ -174,9 +154,10 @@ fn is_markup_char(c: char) -> bool {
 
 /// גוף תג שבירה, בלי `<`: `/` פותח אופציונלי, שם מהרשימה המשותפת עם
 /// האינדוקס, ואחרי השם `>` מיד או תו לא-אלפאנומרי ואז שאר התג. הארוכים
-/// קודם, שגם `pre` וגם `p` ייבחנו בסדר שממצה את החלופות.
+/// קודם, שגם `pre` וגם `p` ייבחנו בסדר שממצה את החלופות. sup/sub תמיד שוברים
+/// כאן — חריג האות התלויה (`מְ<sup>נַ</sup>שֶּׁה`) של האינדוקס אינו ממודל.
 static BREAKING_TAG_BODY: Lazy<String> = Lazy::new(|| {
-    let mut names: Vec<&str> = BREAKING_TAG_NAMES.to_vec();
+    let mut names: Vec<&str> = [BREAKING_TAG_NAMES, SCRIPT_TAG_NAMES].concat();
     names.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
     format!(
         "/?(?:{names})(?:[^>a-zA-Z0-9][^>]*)?>",
@@ -189,11 +170,11 @@ static BREAKING_TAG_BODY: Lazy<String> = Lazy::new(|| {
 /// Dart) מוציא ממנו את תגי השבירה, כך ששתי חלופות התג נשארות זרות —
 /// הזרות היא מה שמונע התפוצצות backtracking.
 static INLINE_TAG: Lazy<String> =
-    Lazy::new(|| format!("<(?!{body})[^>]*>", body = &*BREAKING_TAG_BODY));
+    Lazy::new(|| format!("<(?!{body})[^>]*>", body = *BREAKING_TAG_BODY));
 
 /// תג שבירה (`<br>`, `</p>`…) — האינדוקס ממיר אותו לרווח
 /// ([`BREAKING_TAG_NAMES`]), ולכן בהדגשה הוא שובר טוקן.
-static BREAKING_TAG: Lazy<String> = Lazy::new(|| format!("<{body}", body = &*BREAKING_TAG_BODY));
+static BREAKING_TAG: Lazy<String> = Lazy::new(|| format!("<{body}", body = *BREAKING_TAG_BODY));
 
 /// מפריד בין שתי מילות שאילתה סמוכות: חייב לכלול לפחות שובר-טוקן אחד
 /// (תו שובר או תג שבירה), ולפניו ואחריו מותרים סימנים רכים ותגי inline.
@@ -202,59 +183,28 @@ static BREAKING_TAG: Lazy<String> = Lazy::new(|| format!("<{body}", body = &*BRE
 static WORD_SEPARATOR: Lazy<String> = Lazy::new(|| {
     format!(
         "(?:{soft}|{tag})*(?:{brk}|{btag})(?:{soft}|{brk}|{tag}|{btag})*",
-        soft = &*SOFT_CHAR_CLASS,
-        brk = &*BREAK_CHAR_CLASS,
-        tag = &*INLINE_TAG,
-        btag = &*BREAKING_TAG,
+        soft = *SOFT_CHAR_CLASS,
+        brk = *BREAK_CHAR_CLASS,
+        tag = *INLINE_TAG,
+        btag = *BREAKING_TAG,
     )
 });
 
-/// Cumulative per-word pattern length budget. Display patterns are ~3× longer
-/// than index-term patterns (each letter carries a marks class), so this is
+/// Pattern-body budget for each source (query shape or matched terms).
+/// A hybrid affix+typo word has one bounded source of each kind, so spelling
+/// branches cannot consume the matched-term allowance. Display patterns are
+/// ~3× longer than index-term patterns (each letter carries a marks class), so this is
 /// looser than `hebrew_query::MAX_PATTERN_CHARS`; at least one branch is
 /// always kept. Raised with the search-side budgets (parity), but capped
 /// short of a strict 3× of the index budget — past ~12k chars the app-side
 /// `RegExp` gets slow while extra branches stop adding visible highlights.
 const MAX_DISPLAY_PATTERN_CHARS: usize = 12_000;
 
-/// מילה שלמה אחת בין שתי מילות השאילתה, כפי שהטוקנייזר של האינדקס מודד
-/// אותה: פותחת ומסתיימת באות/ספרה, ובתוכה מותרים סימנים רכים ותגי inline
-/// (`רמב״ם`, `פ.ב.י`, `מי<b>לה` — טוקן אחד). תג שבירה אינו מותר בתוך
-/// מילה — באינדקס הוא רווח.
-///
-/// ספירה לפי רווחים (`\S+`) אינה שקולה: `כי־גר` הוא שתי מילים באינדקס, ולכן
-/// היא הדגישה `תדע כי־גר יהיה זרעך` במרווח 2 בעוד החיפוש דורש 3 — מילים
-/// מודגשות לצד "אין תוצאות".
-static INTERMEDIATE_WORD: Lazy<String> = Lazy::new(|| {
-    format!(
-        "{alnum}(?:(?:{soft}|{tag})*{alnum})*",
-        alnum = &*ALNUM_CLASS,
-        soft = &*SOFT_CHAR_CLASS,
-        tag = &*INLINE_TAG,
-    )
-});
-
-/// Separator allowing up to `max_intermediate_words` whole words between two
-/// adjacent query words (the "מרווח בין מילים" search option).
-fn separator_with_spacing(max_intermediate_words: u32) -> String {
-    if max_intermediate_words == 0 {
-        WORD_SEPARATOR.to_string()
-    } else {
-        format!(
-            "{sep}(?:{word}{sep}){{0,{n}}}",
-            sep = &*WORD_SEPARATOR,
-            word = &*INTERMEDIATE_WORD,
-            n = max_intermediate_words
-        )
-    }
-}
-
 // ── Spacing resolution ─────────────────────────────────────────────────────
 
 /// Resolves the allowed intermediate-word count for the gap after word `i` —
-/// the shared [`hebrew_query::resolve_gaps`] (mirroring the historical Dart
-/// `_highlightSeparatorForIndex`), so the book highlight and the engine's
-/// per-pair phrase verification agree gap-by-gap.
+/// the shared [`hebrew_query::resolve_gaps`], so the book highlight and the
+/// engine's per-pair phrase verification agree gap-by-gap.
 fn spacing_for_gaps(
     custom_spacing: &HashMap<String, String>,
     distance: u32,
@@ -326,7 +276,7 @@ fn push_escaped_char(out: &mut String, ch: char) {
 /// Expands one query word (plus its alternatives) into display branches:
 /// spelling variants when כתיב מלא/חסר is on, then one charwise pattern per
 /// term, deduplicated in insertion order and kept within the length budget.
-fn build_word_display_pattern(word: &str, flags: &WordFlags, alternatives: &[String]) -> String {
+fn display_terms(word: &str, flags: &WordFlags, alternatives: &[String]) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     let mut seen_terms: HashSet<String> = HashSet::new();
 
@@ -365,13 +315,54 @@ fn build_word_display_pattern(word: &str, flags: &WordFlags, alternatives: &[Str
     for alt in alternatives {
         push_term(&mut terms, &mut seen_terms, alt);
     }
+    terms
+}
+
+fn bounded_charwise_display_pattern(term: &str) -> Option<String> {
+    // Count characters before allocating a potentially huge display regex.
+    // The same pieces are appended by `charwise_display_pattern` below.
+    let marks = ATTACHED_MARKS_CLASS.chars().count();
+    let mut previous_hebrew = false;
+    let mut length = 0;
+    for c in term.chars() {
+        let hebrew = matches!(c, 'א'..='ת');
+        if previous_hebrew && hebrew {
+            length += OPTIONAL_QUOTES.len();
+        }
+        previous_hebrew = hebrew;
+        length += match c {
+            'א'..='ת' => 1 + marks,
+            '"' => GERSHAYIM_DISPLAY_CLASS.len(),
+            '\'' => GERESH_DISPLAY_CLASS.len(),
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => 2,
+            _ => 1,
+        };
+        if length > MAX_DISPLAY_PATTERN_CHARS {
+            return None;
+        }
+    }
+    Some(charwise_display_pattern(term))
+}
+
+fn build_word_display_pattern(
+    word: &str,
+    flags: &WordFlags,
+    alternatives: &[String],
+) -> Option<String> {
+    let terms = display_terms(word, flags, alternatives);
 
     // Length budget: keep branches while the cumulative size stays under the
-    // cap; the first branch is always kept so the pattern is never empty.
+    // cap. An oversized first branch fails generation rather than truncating
+    // the typed root or blocking the rendering isolate during compilation.
     let mut branches: Vec<String> = Vec::new();
     let mut total = 0usize;
     for term in &terms {
-        let branch = charwise_display_pattern(term);
+        let Some(branch) = bounded_charwise_display_pattern(term) else {
+            if branches.is_empty() {
+                return None;
+            }
+            break;
+        };
         let len = branch.chars().count();
         if !branches.is_empty() && total + len > MAX_DISPLAY_PATTERN_CHARS {
             break;
@@ -380,11 +371,37 @@ fn build_word_display_pattern(word: &str, flags: &WordFlags, alternatives: &[Str
         branches.push(branch);
     }
 
-    match branches.len() {
+    Some(match branches.len() {
         0 => String::new(),
         1 => branches.into_iter().next().unwrap(),
         _ => format!("(?:{})", branches.join("|")),
+    })
+}
+
+fn matcher_branches(
+    word: &str,
+    flags: &WordFlags,
+    alternatives: &[String],
+) -> Vec<(String, String, String)> {
+    let mut branches = Vec::new();
+    let mut total = 0;
+    for root in display_terms(word, flags, alternatives) {
+        let pattern = charwise_display_pattern(&root);
+        let len = pattern.chars().count();
+        if !branches.is_empty() && total + len > MAX_DISPLAY_PATTERN_CHARS {
+            break;
+        }
+        total += len;
+        for arm in affix_arms(&root, flags, false) {
+            let core = if arm.core == root {
+                pattern.clone()
+            } else {
+                charwise_display_pattern(&arm.core)
+            };
+            branches.push((arm.lead, core, arm.trail));
+        }
     }
+    branches
 }
 
 // ── Public entry point ─────────────────────────────────────────────────────
@@ -395,11 +412,13 @@ fn build_word_display_pattern(word: &str, flags: &WordFlags, alternatives: &[Str
 ///
 /// - `query` — the raw query string as typed (nikud and punctuation allowed).
 /// - `distance` — default intermediate-word allowance between adjacent words
-///   when `custom_spacing` is empty.
+///   without a valid `custom_spacing` override.
 /// - `custom_spacing` — per-pair overrides keyed `"i-(i+1)"` → word count.
 /// - `alternative_words` — synonyms per word position (0-indexed).
 /// - `search_options` — per-word option checkboxes, keyed `"{word}_{index}"`,
 ///   with the same word tokenization used for engine queries.
+/// - `any_order` — the words in any order within one window (see
+///   [`crate::hebrew_query::resolve_proximity`]).
 ///
 /// Returns `None` when the query contains no highlightable words.
 pub fn build_display_highlight(
@@ -408,6 +427,7 @@ pub fn build_display_highlight(
     custom_spacing: &HashMap<String, String>,
     alternative_words: &HashMap<u32, Vec<String>>,
     search_options: &HashMap<String, HashMap<String, bool>>,
+    any_order: bool,
 ) -> Option<DisplayHighlight> {
     let words = split_query_words(query);
     if words.is_empty() {
@@ -416,13 +436,15 @@ pub fn build_display_highlight(
 
     let mut word_patterns: Vec<String> = Vec::new();
     let mut word_boundary_eligible: Vec<bool> = Vec::new();
+    let mut plans = Vec::new();
+    let mut word_keys = Vec::new();
     for (i, word) in words.iter().enumerate() {
         let flags = word_flags_at(&words, i, search_options);
         let alts = alternative_words
             .get(&(i as u32))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let pattern = build_word_display_pattern(word, &flags, alts);
+        let pattern = build_word_display_pattern(word, &flags, alts)?;
         if pattern.is_empty() {
             // Word vanished under normalization (e.g. a nikud-only token);
             // skip it rather than emit an empty branch that matches anywhere.
@@ -438,47 +460,63 @@ pub fn build_display_highlight(
             || flags.aramaic_prefix;
         word_patterns.push(pattern);
         word_boundary_eligible.push(!has_expansion);
+        plans.push(matcher_branches(word, &flags, alts));
+        word_keys.push(normalize_for_index(word));
     }
 
     assemble_display_highlight(
         word_patterns,
         word_boundary_eligible,
+        plans,
+        word_keys,
         distance,
         custom_spacing,
+        any_order,
     )
 }
 
-/// Joins per-word patterns into the final [`DisplayHighlight`]: the combined
-/// pattern chains the words with [`separator_with_spacing`] per gap. Shared by
-/// the query-shape and matched-terms entry points.
+/// Prepares per-word token regexes and the bounded phrase matcher. Single-word
+/// compatibility patterns are retained; multiword patterns are deliberately a
+/// safe never-match sentinel because ECMAScript phrase gaps can backtrack.
 fn assemble_display_highlight(
     word_patterns: Vec<String>,
     word_boundary_eligible: Vec<bool>,
+    plans: Vec<Vec<(String, String, String)>>,
+    word_keys: Vec<String>,
     distance: u32,
     custom_spacing: &HashMap<String, String>,
+    any_order: bool,
 ) -> Option<DisplayHighlight> {
     if word_patterns.is_empty() {
         return None;
     }
 
-    let spacing = spacing_for_gaps(custom_spacing, distance, word_patterns.len());
+    let proximity = crate::hebrew_query::resolve_proximity(
+        spacing_for_gaps(custom_spacing, distance, word_patterns.len()),
+        distance,
+        custom_spacing,
+        any_order,
+    );
     let combined_pattern = if word_patterns.len() == 1 {
         word_patterns[0].clone()
     } else {
-        let mut combined = String::new();
-        for (i, pattern) in word_patterns.iter().enumerate() {
-            combined.push_str(pattern);
-            if i < word_patterns.len() - 1 {
-                combined.push_str(&separator_with_spacing(spacing[i]));
-            }
-        }
-        combined
+        // ECMAScript backtracking over multiple independent word gaps can
+        // freeze a rendering isolate. Multiword callers must use `matcher`.
+        "(?!)".to_string()
     };
 
+    let matcher = crate::highlight_matcher::PreparedHighlightMatcher::new(
+        plans,
+        proximity,
+        word_boundary_eligible.clone(),
+    )
+    .ok()?
+    .with_pdf_word_keys(word_keys);
     Some(DisplayHighlight {
         combined_pattern,
         word_patterns,
         word_boundary_eligible,
+        matcher,
     })
 }
 
@@ -489,34 +527,53 @@ fn assemble_display_highlight(
 /// Alternation in Dart's `RegExp` is leftmost-first, so a shorter term that
 /// prefixes a longer one (`ספר` vs `ספרים`) must come after it or it would
 /// truncate the longer word's highlight. Budget-capped like
-/// [`build_word_display_pattern`]; the first branch is always kept.
-fn build_terms_display_pattern(terms: &[String]) -> String {
-    let mut sorted: Vec<&str> = terms.iter().map(String::as_str).collect();
-    sorted.sort_by(|a, b| {
-        b.chars()
-            .count()
-            .cmp(&a.chars().count())
-            .then_with(|| a.cmp(b))
-    });
-    sorted.dedup();
+/// [`build_word_display_pattern`]: the budget keeps `word` itself first, then
+/// the terms closest to it in length — cutting longest-first dropped the typed
+/// word whenever it had thousands of variants.
+fn build_terms_display_pattern(terms: &[String], word: &str, budget: usize) -> String {
+    let word_len = word.chars().count();
+    // Count UTF-8 characters once per term, not for every sort comparison.
+    let mut by_priority: Vec<(&str, usize)> = terms
+        .iter()
+        .map(|term| (term.as_str(), term.chars().count()))
+        .collect();
+    by_priority.sort_unstable_by_key(|&(term, len)| (term != word, len.abs_diff(word_len), term));
+    by_priority.dedup();
 
-    let mut branches: Vec<String> = Vec::new();
+    let mut kept: Vec<(&str, usize, String)> = Vec::new();
     let mut total = 0usize;
-    for term in sorted {
+    for (term, term_len) in by_priority {
         let branch = charwise_display_pattern(term);
         let len = branch.chars().count();
-        if !branches.is_empty() && total + len > MAX_DISPLAY_PATTERN_CHARS {
+        if !kept.is_empty() && total + len > budget {
             break;
         }
         total += len;
-        branches.push(branch);
+        kept.push((term, term_len, branch));
     }
+    kept.sort_unstable_by(|(a, a_len, _), (b, b_len, _)| b_len.cmp(a_len).then_with(|| a.cmp(b)));
+    let branches: Vec<String> = kept.into_iter().map(|(_, _, branch)| branch).collect();
 
     match branches.len() {
         0 => String::new(),
         1 => branches.into_iter().next().unwrap(),
         _ => format!("(?:{})", branches.join("|")),
     }
+}
+
+/// The display branches applied to normalized index terms. Mark classes and
+/// typographic quote forms cannot occur in those terms; keeping them in this
+/// temporary classifier multiplies compilation work without adding coverage.
+fn normalized_term_coverage_pattern(plan: &[(String, String, String)]) -> String {
+    let branches: Vec<String> = plan
+        .iter()
+        .map(|(lead, root, trail)| format!("(?:{lead})(?:{root})(?:{trail})"))
+        .collect();
+    format!("\\A(?:{})\\z", branches.join("|"))
+        .replace(ATTACHED_MARKS_CLASS, "")
+        .replace(OPTIONAL_QUOTES, "[\"']{0,2}")
+        .replace(GERSHAYIM_DISPLAY_CLASS, "(?:\"|'{2})")
+        .replace(GERESH_DISPLAY_CLASS, "'")
 }
 
 /// Builds display-highlight patterns from the *index terms the query actually
@@ -526,16 +583,17 @@ fn build_terms_display_pattern(terms: &[String]) -> String {
 ///
 /// Per word, the pattern source depends on the active options:
 ///
-/// - **Typo tolerance** (with or without other options): the matched index
-///   terms — Levenshtein variants the query-shape builder cannot reproduce —
-///   are painted as whole tokens. Token boundaries are kept unless a
-///   boundary-breaking expansion is also active, in which case they are waived
-///   so the variant still highlights inside an inflected form.
-/// - **Boundary-breaking expansion without typo** (prefix / suffix / partial):
-///   the compact query-shape pattern highlights only the typed substring/root
-///   with boundaries waived. Unlike the term list it is not budget-truncated,
-///   so every occurrence highlights — the term list can drop visible words when
-///   the option matches thousands of index tokens.
+/// - **Typo tolerance without expansion**: the matched index terms —
+///   Levenshtein variants the query-shape builder cannot reproduce — are
+///   painted as whole tokens, boundaries kept.
+/// - **Boundary-breaking expansion** (prefix / suffix / partial): the compact
+///   query-shape pattern highlights only the typed substring/root with
+///   boundaries waived. Unlike the term list it is not budget-truncated, so
+///   every occurrence highlights — the term list can drop visible words when
+///   the option matches thousands of index tokens. With typo tolerance, the
+///   matched terms the word's own branches do not accept are added as whole
+///   tokens, with their own matched-term budget. Each source is bounded;
+///   combining them can use up to twice the per-source allowance.
 /// - **No expansion** (plain / spelling): the matched whole tokens, boundaries
 ///   kept.
 ///
@@ -550,6 +608,7 @@ pub fn build_display_highlight_from_terms(
     alternative_words: &HashMap<u32, Vec<String>>,
     search_options: &HashMap<String, HashMap<String, bool>>,
     per_word_terms: &[Vec<String>],
+    any_order: bool,
 ) -> Option<DisplayHighlight> {
     let normalized = normalize_for_index(query);
     let words = split_query_words(&normalized);
@@ -559,6 +618,8 @@ pub fn build_display_highlight_from_terms(
 
     let mut word_patterns: Vec<String> = Vec::new();
     let mut word_boundary_eligible: Vec<bool> = Vec::new();
+    let mut plans = Vec::new();
+    let mut word_keys = Vec::new();
     for (i, word) in words.iter().enumerate() {
         let flags = word_flags_at(&words, i, search_options);
         let alts = alternative_words
@@ -570,35 +631,64 @@ pub fn build_display_highlight_from_terms(
         // הרחבה ששוברת גבול-מילה (קידומת/סיומת/חלק-ממילה): ה-query-shape
         // קומפקטי, מכסה כל התאמה ומדגיש רק את החלק שהוקלד — בניגוד למונחי-
         // האינדקס שחסומים בתקציב ומדגישים מילים שלמות. מונחי-האינדקס נשמרים
-        // לשגיאות-כתיב (וריאנטי Levenshtein שה-query-shape אינו יודע להפיק);
-        // כשגם הרחבה פעילה מוותרים על גבול-המילה כדי שהווריאנטים לא ייפסלו.
+        // לשגיאות-כתיב (וריאנטים שה-query-shape אינו יודע להפיק).
         let has_expansion = flags.prefix
             || flags.suffix
             || flags.gram_prefix
             || flags.gram_suffix
             || flags.partial
             || flags.aramaic_prefix;
-        let (pattern, boundary_eligible) = if !matched.is_empty() && !(has_expansion && !flags.typo)
-        {
-            (build_terms_display_pattern(matched), !has_expansion)
+        // מונחי-האינדקס הם טוקנים שלמים, כולל הקידומת/הסיומת — בלי חלון.
+        let (pattern, boundary_eligible, plan) = if !matched.is_empty() && !has_expansion {
+            let pattern = build_terms_display_pattern(matched, word, MAX_DISPLAY_PATTERN_CHARS);
+            let plan = vec![(String::new(), pattern.clone(), String::new())];
+            (pattern, true, plan)
         } else {
-            (
-                build_word_display_pattern(word, &flags, alts),
-                !has_expansion,
-            )
+            let mut pattern = build_word_display_pattern(word, &flags, alts)?;
+            let mut plan = matcher_branches(word, &flags, alts);
+            if flags.typo && !pattern.is_empty() {
+                // מונח שענפי המילה כבר תופסים היה ממלא את התקציב ודוחק את וריאנטי-הטעות.
+                let covered_pattern = normalized_term_coverage_pattern(&plan);
+                let covered = regex::RegexBuilder::new(&covered_pattern)
+                    .case_insensitive(true)
+                    .build()
+                    .ok();
+                let typo_terms: Vec<String> = matched
+                    .iter()
+                    .filter(|term| !covered.as_ref().is_some_and(|re| re.is_match(term)))
+                    .cloned()
+                    .collect();
+                // Keep the original matched-term allowance independently of
+                // the query shape. Full/defective spelling can fill the shape
+                // budget even when the index contains only two typo tokens.
+                // Covered forms need no term slots; every typo kept by the old
+                // terms-only builder can therefore still fit here.
+                let typo_pattern =
+                    build_terms_display_pattern(&typo_terms, word, MAX_DISPLAY_PATTERN_CHARS);
+                if !typo_pattern.is_empty() {
+                    pattern = format!("(?:{pattern}|{typo_pattern})");
+                    plan.push((String::new(), typo_pattern, String::new()));
+                }
+            }
+            (pattern, !has_expansion, plan)
         };
         if pattern.is_empty() {
             continue;
         }
         word_patterns.push(pattern);
         word_boundary_eligible.push(boundary_eligible);
+        plans.push(plan);
+        word_keys.push(word.clone());
     }
 
     assemble_display_highlight(
         word_patterns,
         word_boundary_eligible,
+        plans,
+        word_keys,
         distance,
         custom_spacing,
+        any_order,
     )
 }
 
@@ -716,7 +806,15 @@ fn literal_charwise_pattern(word: &str, is_last_word: bool) -> String {
     // כל תו מוסיף את ATTACHED_MARKS_CLASS (~25 בתים) ואולי מחלקת גרש/גרשיים;
     // הקצאה מראש נדיבה מונעת reallocations בלולאה.
     let mut out = String::with_capacity(word.len() * 30);
+    let mut prev_was_letter = false;
     for ch in word.chars().take(core_len) {
+        // בין שתי אותיות עבריות רצופות — גרשיים אופציונליים, בדיוק כמו
+        // charwise_display_pattern: בלעדיהם "רשי" הדגיש את רש״י בגוף הספר
+        // אך החלונית הציגה "אין תוצאות" (Otzaria/otzaria#1054).
+        if prev_was_letter && matches!(ch, 'א'..='ת') {
+            out.push_str(OPTIONAL_QUOTES);
+        }
+        prev_was_letter = matches!(ch, 'א'..='ת');
         if is_query_quote(ch) {
             push_quote_class(&mut out, ch);
         } else {
@@ -874,6 +972,33 @@ mod tests {
         }
 
         #[test]
+        fn bare_query_matches_printed_gershayim() {
+            // Otzaria/otzaria#1054: המציאה חייבת ללכת אחרי ההדגשה — "רשי"
+            // בלי גרשיים מוצא את רש״י המודפס, על כל צורות הגרשיים.
+            // הבדיקה על תבנית-המילה בלבד: ל-fancy_regex אין lookbehind
+            // באורך משתנה, וגבולות המילה מכוסים בבדיקות המבנה למעלה.
+            let word = super::super::literal_charwise_pattern("רשי", true);
+            let re = fancy_regex::Regex::new(&format!("^(?:{word})$")).unwrap();
+            assert!(re.is_match("רש\u{05F4}י").unwrap());
+            assert!(re.is_match("רש\"י").unwrap());
+            // זוג-גרשים מודפס (מוסכמת קבצים ישנים) ≡ גרשיים.
+            assert!(re.is_match("רש''י").unwrap());
+            // בלי גרשיים בטקסט — עדיין נמצא.
+            assert!(re.is_match("רשי").unwrap());
+            // רווח אינו גרשיים — אין זליגה בין מילים.
+            assert!(!re.is_match("רש י").unwrap());
+        }
+
+        #[test]
+        fn optional_quotes_do_not_relax_explicit_quotes() {
+            // שאילתה עם גרשיים מפורשים עדיין דורשת גרשיים בטקסט.
+            let word = super::super::literal_charwise_pattern("רש\"י", true);
+            let re = fancy_regex::Regex::new(&format!("^(?:{word})$")).unwrap();
+            assert!(re.is_match("רש\u{05F4}י").unwrap());
+            assert!(!re.is_match("רשי").unwrap());
+        }
+
+        #[test]
         fn metacharacters_are_escaped() {
             let p = build_literal_pattern("א.ב").unwrap();
             assert!(p.contains(r"\."));
@@ -887,8 +1012,15 @@ mod tests {
     }
 
     fn build(query: &str) -> DisplayHighlight {
-        build_display_highlight(query, 0, &HashMap::new(), &HashMap::new(), &HashMap::new())
-            .expect("pattern")
+        build_display_highlight(
+            query,
+            0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+        )
+        .expect("pattern")
     }
 
     fn options_for(
@@ -920,10 +1052,26 @@ mod tests {
     }
 
     #[test]
+    fn individual_display_branch_budget_is_checked_before_compilation() {
+        let below = "a".repeat(MAX_DISPLAY_PATTERN_CHARS);
+        assert_eq!(bounded_charwise_display_pattern(&below).unwrap(), below);
+        assert!(bounded_charwise_display_pattern(&format!("{below}a")).is_none());
+        // Escapes, nikud tolerance and optional quotes count toward the same
+        // budget as the output, not just the number of typed root letters.
+        for term in ["אב'\"", "a.*", "תורה", "\u{1F600}"] {
+            assert_eq!(
+                bounded_charwise_display_pattern(term).unwrap(),
+                charwise_display_pattern(term)
+            );
+        }
+    }
+
+    #[test]
     fn multi_word_joined_by_separator() {
         let hl = build("שלום עולם");
         assert_eq!(hl.word_patterns.len(), 2);
-        assert!(hl.combined_pattern.contains(&*WORD_SEPARATOR));
+        assert_eq!(hl.combined_pattern, "(?!)");
+        assert_eq!(hl.matcher.find_matches("שלום עולם", &[]).len(), 1);
         assert!(!hl.combined_pattern.contains("\\S+"));
     }
 
@@ -935,9 +1083,11 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            false,
         )
         .unwrap();
-        assert!(hl.combined_pattern.contains("{0,2}"));
+        assert_eq!(hl.matcher.find_matches("שלום א ב עולם", &[]).len(), 1);
+        assert!(hl.matcher.find_matches("שלום א ב ג עולם", &[]).is_empty());
     }
 
     /// מספר המילים שהטוקנייזר של האינדקס מוצא ב-`text` — מקור האמת שאליו
@@ -961,11 +1111,10 @@ mod tests {
                 &HashMap::new(),
                 &HashMap::new(),
                 &HashMap::new(),
+                false,
             )
             .unwrap();
-            // fancy-regex: התבנית המשולבת כוללת lookahead, כמו ב-RegExp של Dart.
-            let re = fancy_regex::Regex::new(&hl.combined_pattern).unwrap();
-            if re.is_match(text).unwrap() {
+            if !hl.matcher.find_matches(text, &[]).is_empty() {
                 return Some(distance);
             }
         }
@@ -976,9 +1125,9 @@ mod tests {
     fn the_three_classes_partition_every_char_by_tokenizer_rules() {
         // המחלקות נגזרות מהפרדיקטים של הטוקנייזר, והטסט אוכף גם את הגזירה
         // וגם את הזרות שביניהן — הזרות היא מה שמונע התפוצצות backtracking.
-        let alnum = regex::Regex::new(&format!("^{}$", &*ALNUM_CLASS)).unwrap();
-        let soft = regex::Regex::new(&format!("^{}$", &*SOFT_CHAR_CLASS)).unwrap();
-        let brk = regex::Regex::new(&format!("^{}$", &*BREAK_CHAR_CLASS)).unwrap();
+        let alnum = regex::Regex::new(&format!("^{}$", *ALNUM_CLASS)).unwrap();
+        let soft = regex::Regex::new(&format!("^{}$", *SOFT_CHAR_CLASS)).unwrap();
+        let brk = regex::Regex::new(&format!("^{}$", *BREAK_CHAR_CLASS)).unwrap();
 
         for &(start, end) in SEPARATOR_DOMAIN {
             for code in start..=end {
@@ -1077,6 +1226,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            false,
         )
         .unwrap();
         assert!(
@@ -1127,6 +1277,34 @@ mod tests {
     }
 
     #[test]
+    fn script_tag_between_the_words_is_a_separator() {
+        for text in [
+            "תדע<sup>12</sup>זרעך",
+            "תדע<sup class=\"footnote-marker\">א</sup><i class=\"footnote\">זרעך",
+            "תדע<SUB>30</SUB> זרעך",
+        ] {
+            assert_eq!(
+                min_matching_distance("תדע זרעך", text, 2),
+                Some(1),
+                "טקסט {text:?}: תוכן התג הוא מילה בין המילים"
+            );
+        }
+        assert_eq!(
+            min_matching_distance("תדע זרעך", "תדע<sup></sup>זרעך", 2),
+            Some(0)
+        );
+        assert_eq!(min_matching_distance("תדע זרעך", "תדע<supx>זרעך", 2), None);
+        // The in-book literal pattern's separator, compiled case-insensitive as Dart does.
+        let separator = fancy_regex::Regex::new(&format!("(?i)^(?:{})$", *WORD_SEPARATOR)).unwrap();
+        for tag in ["<sup>", "</SUP>", "<sub class=\"x\">", "</sub><i>"] {
+            assert!(separator.is_match(tag).unwrap(), "{tag:?}");
+        }
+        for tag in ["<supx>", "<span>", "<small>", "<strong>", "<s>"] {
+            assert!(!separator.is_match(tag).unwrap(), "{tag:?}");
+        }
+    }
+
+    #[test]
     fn adjacent_words_match_across_transparent_punctuation() {
         // "תדע." + "זרעך" הם שני טוקנים סמוכים באינדקס (הנקודה נשמטת),
         // ולכן ההדגשה חייבת להתאים כבר במרווח 0.
@@ -1143,15 +1321,21 @@ mod tests {
     #[test]
     fn custom_spacing_overrides_distance() {
         let spacing = HashMap::from([("0-1".to_string(), "3".to_string())]);
-        let hl =
-            build_display_highlight("שלום עולם", 1, &spacing, &HashMap::new(), &HashMap::new())
-                .unwrap();
-        assert!(hl.combined_pattern.contains("{0,3}"));
-        assert!(!hl.combined_pattern.contains("{0,1}"));
+        let hl = build_display_highlight(
+            "שלום עולם",
+            1,
+            &spacing,
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(hl.matcher.find_matches("שלום א ב ג עולם", &[]).len(), 1);
+        assert!(hl.matcher.find_matches("שלום א ב ג ד עולם", &[]).is_empty());
     }
 
     #[test]
-    fn missing_spacing_key_falls_back_to_max_custom_value() {
+    fn issue_6102_missing_spacing_key_uses_global_distance() {
         let spacing = HashMap::from([("1-2".to_string(), "4".to_string())]);
         let hl = build_display_highlight(
             "אחד שנים שלוש",
@@ -1159,10 +1343,33 @@ mod tests {
             &spacing,
             &HashMap::new(),
             &HashMap::new(),
+            false,
         )
         .unwrap();
-        // Gap 0-1 has no key → falls back to the max custom value (4).
-        assert_eq!(hl.combined_pattern.matches("{0,4}").count(), 2);
+        assert_eq!(
+            hl.matcher.find_matches("אחד שנים ה ו ז ח שלוש", &[]).len(),
+            1
+        );
+        assert!(hl
+            .matcher
+            .find_matches("אחד א שנים ה ו ז ח שלוש", &[])
+            .is_empty());
+    }
+
+    #[test]
+    fn issue_6102_wider_global_distance_is_preserved_in_display() {
+        let spacing = HashMap::from([("1-2".to_string(), "0".to_string())]);
+        let hl = build_display_highlight(
+            "אחד שנים שלוש",
+            3,
+            &spacing,
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(hl.matcher.find_matches("אחד א ב ג שנים שלוש", &[]).len(), 1);
+        assert!(hl.matcher.find_matches("אחד שנים א שלוש", &[]).is_empty());
     }
 
     #[test]
@@ -1192,7 +1399,8 @@ mod tests {
     fn spelling_option_fans_variants() {
         let options = options_for("שלום", 0, "כתיב מלא/חסר");
         let hl =
-            build_display_highlight("שלום", 0, &HashMap::new(), &HashMap::new(), &options).unwrap();
+            build_display_highlight("שלום", 0, &HashMap::new(), &HashMap::new(), &options, false)
+                .unwrap();
         assert!(hl.combined_pattern.starts_with("(?:"));
         assert!(hl.combined_pattern.contains('|'));
         // The defective spelling (שלם) must be one of the branches.
@@ -1212,8 +1420,15 @@ mod tests {
             "חלק ממילה",
         ] {
             let options = options_for("ספר", 0, option);
-            let hl = build_display_highlight("ספר", 0, &HashMap::new(), &HashMap::new(), &options)
-                .unwrap();
+            let hl = build_display_highlight(
+                "ספר",
+                0,
+                &HashMap::new(),
+                &HashMap::new(),
+                &options,
+                false,
+            )
+            .unwrap();
             assert_eq!(hl.word_boundary_eligible, vec![false], "option: {option}");
             // The pattern stays the plain root — the boundary flag alone
             // widens matching to inflected words.
@@ -1221,12 +1436,172 @@ mod tests {
         }
     }
 
+    fn all_words_option(query: &str, option: &str) -> HashMap<String, HashMap<String, bool>> {
+        split_query_words(query)
+            .iter()
+            .enumerate()
+            .flat_map(|(i, w)| options_for(w, i, option))
+            .collect()
+    }
+
+    fn combined_matches(query: &str, distance: u32, option: &str, text: &str) -> bool {
+        let options = all_words_option(query, option);
+        let hl = build_display_highlight(
+            query,
+            distance,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            false,
+        )
+        .unwrap();
+        !hl.matcher.find_matches(text, &[]).is_empty()
+    }
+
+    #[test]
+    fn prefix_on_an_inner_word_still_matches_the_phrase() {
+        // #1641: המנוע מוצא "הרשב"א ... דגיטין" עם קידומות, וההדגשה נפלה כולה.
+        let text = "וכתב הרשב\"א ז\"ל בתשובה ובפ\"ב דגיטין";
+        assert!(combined_matches("רשב\"א גיטין", 30, "קידומות", text));
+        assert!(combined_matches(
+            "רשב\"א גיטין",
+            30,
+            "קידומות דקדוקיות",
+            text
+        ));
+        assert!(combined_matches("רשב\"א גיטין", 30, "חלק ממילה", text));
+    }
+
+    #[test]
+    fn suffix_on_an_inner_word_still_matches_the_phrase() {
+        assert!(combined_matches("ספר תורה", 0, "סיומות", "ספרים תורה"));
+        assert!(combined_matches(
+            "ספר תורה",
+            0,
+            "סיומות דקדוקיות",
+            "ספריו תורה"
+        ));
+    }
+
+    #[test]
+    fn affix_window_stays_inside_the_token_and_bounded() {
+        // הקידומת חייבת להיות צמודה למילה — מילה נוספת אינה נבלעת בחלון.
+        assert!(!combined_matches("ספר תורה", 0, "קידומות", "ספר אב תורה"));
+        // חלון הקידומות הדקדוקיות הוא 4 אותיות — חמש כבר מחוץ לו.
+        assert!(combined_matches(
+            "ספר תורה",
+            0,
+            "קידומות דקדוקיות",
+            "ספר כשבהתורה"
+        ));
+        assert!(!combined_matches(
+            "ספר תורה",
+            0,
+            "קידומות דקדוקיות",
+            "ספר אבגדהתורה"
+        ));
+        // בלי אפשרות — אין חלון.
+        assert!(!combined_matches(
+            "ספר תורה",
+            0,
+            "כתיב מלא/חסר",
+            "ספר בתורה"
+        ));
+    }
+
+    #[test]
+    fn prefix_across_nikud_and_inline_tags() {
+        assert!(combined_matches("אמר משה", 0, "קידומות", "אָמַר <b>וּ</b>מֹשֶׁה"));
+    }
+
+    fn plain_matches(query: &str, distance: u32, text: &str) -> bool {
+        let hl = build_display_highlight(
+            query,
+            distance,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+        !hl.matcher.find_matches(text, &[]).is_empty()
+    }
+
+    const KETIV_QERE_LINE: &str = "עַל־הָאָ֖רֶץ <span class=\"mam-kq\"><span class=\"mam-kq-k\">(הוצא)</span> <span class=\"mam-kq-q\">[הַיְצֵ֣א]</span></span> אִתָּ֑ךְ";
+
+    #[test]
+    fn phrase_matches_across_ketiv_qere_with_either_reading() {
+        // בראשית ח, יז: "הארץ (הוצא) [הַיְצֵא] אִתָּךְ".
+        assert!(plain_matches("הארץ היצא אתך", 0, KETIV_QERE_LINE));
+        assert!(plain_matches("הארץ הוצא אתך", 0, KETIV_QERE_LINE));
+    }
+
+    #[test]
+    fn paired_reading_counts_as_one_intermediate_word() {
+        assert!(plain_matches("הארץ אתך", 1, KETIV_QERE_LINE));
+        assert!(!plain_matches("הארץ אתך", 0, KETIV_QERE_LINE));
+    }
+
+    #[test]
+    fn a_lone_bracket_or_parenthesis_word_is_not_skipped() {
+        // רק זוג מלא הוא מילה אחת; "[אם]" לבד הוא מילה נפרדת גם באינדקס.
+        assert!(!plain_matches("כי עונותיכם", 0, "כי [אם] עונותיכם"));
+        assert!(!plain_matches("כי עונותיכם", 0, "כי (אם) עונותיכם"));
+    }
+
+    #[test]
+    fn punctuated_readings_follow_token_positions_instead_of_bracket_count() {
+        for text in ["הארץ (א־ב) [ג] אתך", "הארץ (א) [ב,ג] אתך"] {
+            assert!(!plain_matches("הארץ אתך", 1, text));
+            assert!(plain_matches("הארץ אתך", 3, text));
+        }
+        assert!(plain_matches("בלק לך נא", 0, "בלק (לך) [לכה־]נא"));
+        assert!(plain_matches("בלק לכה נא", 0, "בלק (לך) [לכה־]נא"));
+    }
+
+    #[test]
+    fn consecutive_paired_readings_have_bounded_near_miss_matching() {
+        // The former pair-or-word regex took >5 seconds with only 35 pairs.
+        // Place the final query word elsewhere to prevent a global presence
+        // check from hiding a full phrase-matching regression.
+        let n = 2_000;
+        let pairs = "(א) [ב] ".repeat(n);
+        let hl = build_display_highlight(
+            "הארץ אתך",
+            n as u32,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(hl.combined_pattern, "(?!)");
+        let start = std::time::Instant::now();
+        assert!(hl
+            .matcher
+            .find_matches(&format!("אתך הארץ {pairs}סוף"), &[])
+            .is_empty());
+        assert_eq!(
+            hl.matcher
+                .find_matches(&format!("הארץ {pairs}אתך"), &[])
+                .len(),
+            1
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
     #[test]
     fn alternatives_become_branches() {
         let alternatives = HashMap::from([(0u32, vec!["חכם".to_string()])]);
-        let hl =
-            build_display_highlight("צדיק", 0, &HashMap::new(), &alternatives, &HashMap::new())
-                .unwrap();
+        let hl = build_display_highlight(
+            "צדיק",
+            0,
+            &HashMap::new(),
+            &alternatives,
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
         assert!(hl.combined_pattern.starts_with("(?:"));
         assert!(hl
             .combined_pattern
@@ -1242,7 +1617,8 @@ mod tests {
                     0,
                     &HashMap::new(),
                     &HashMap::new(),
-                    &HashMap::new()
+                    &HashMap::new(),
+                    false
                 )
                 .is_none(),
                 "query: {query:?}"
@@ -1260,24 +1636,45 @@ mod tests {
     fn terms_pattern_sorts_longest_first() {
         // Leftmost-first alternation: ספר before הספרים would truncate the
         // longer word's highlight to its inner substring.
-        let p = build_terms_display_pattern(&["ספר".to_string(), "הספרים".to_string()]);
+        let p = build_terms_display_pattern(
+            &["ספר".to_string(), "הספרים".to_string()],
+            "ספר",
+            MAX_DISPLAY_PATTERN_CHARS,
+        );
         assert_eq!(p, format!("(?:{}|{})", charwise("הספרים"), charwise("ספר")));
     }
 
     #[test]
     fn terms_pattern_dedups_and_bounds_budget() {
-        let dup = build_terms_display_pattern(&["ספר".to_string(), "ספר".to_string()]);
+        let dup = build_terms_display_pattern(
+            &["ספר".to_string(), "ספר".to_string()],
+            "ספר",
+            MAX_DISPLAY_PATTERN_CHARS,
+        );
         assert_eq!(dup, charwise("ספר"));
 
         // Terms far beyond the char budget: the pattern stays bounded but
         // never empty.
         let many: Vec<String> = (0..2_000).map(|i| format!("מלה{i:04}")).collect();
-        let p = build_terms_display_pattern(&many);
+        let p = build_terms_display_pattern(&many, "ספר", MAX_DISPLAY_PATTERN_CHARS);
         assert!(!p.is_empty());
         // The budget bounds the branch bodies; `|` separators and the `(?:)`
         // wrapper add at most one char per branch plus the group frame.
         let branch_count = p.matches('|').count() + 1;
         assert!(p.chars().count() <= MAX_DISPLAY_PATTERN_CHARS + branch_count + 4);
+    }
+
+    #[test]
+    fn terms_pattern_budget_keeps_the_query_word() {
+        // חיפוש מקורב של "מי": אלפי וריאנטים ארוכים. חיתוך מהארוך לקצר השמיט
+        // את המילה שהוקלדה, והספר הפתוח לא הדגיש אותה כלל.
+        let mut terms: Vec<String> = (0..2_000).map(|i| format!("מימים{i:04}")).collect();
+        terms.push("מי".to_string());
+        terms.push("מים".to_string());
+        let p = build_terms_display_pattern(&terms, "מי", MAX_DISPLAY_PATTERN_CHARS);
+        let re = regex::Regex::new(&format!("^(?:{p})$")).unwrap();
+        assert!(re.is_match("מי"));
+        assert!(re.is_match("מים"));
     }
 
     #[test]
@@ -1291,6 +1688,7 @@ mod tests {
             &HashMap::new(),
             &options,
             &[vec!["מסה".to_string()]],
+            false,
         )
         .unwrap();
         assert_eq!(hl.combined_pattern, charwise("מסה"));
@@ -1304,7 +1702,8 @@ mod tests {
         let options = options_for("ספר", 0, "חלק ממילה");
 
         let query_shape =
-            build_display_highlight("ספר", 0, &HashMap::new(), &HashMap::new(), &options).unwrap();
+            build_display_highlight("ספר", 0, &HashMap::new(), &HashMap::new(), &options, false)
+                .unwrap();
         assert_eq!(query_shape.word_boundary_eligible, vec![false]);
 
         let from_terms = build_display_highlight_from_terms(
@@ -1314,6 +1713,7 @@ mod tests {
             &HashMap::new(),
             &options,
             &[vec!["הספרים".to_string(), "ספר".to_string()]],
+            false,
         )
         .unwrap();
         // מילת חלק-ממילה מדגישה את התת-מחרוזת שהוקלדה (כמו ה-query-shape),
@@ -1341,11 +1741,107 @@ mod tests {
             &HashMap::new(),
             &options,
             &[vec!["ספר".to_string(), "םפר".to_string()]],
+            false,
         )
         .unwrap();
         // הווריאנט השגוי נשמר בתבנית, והגבול מוותר (לא נדחה בתוך צורה מורחבת).
         assert!(hl.combined_pattern.contains(&charwise("םפר")));
         assert_eq!(hl.word_boundary_eligible, vec![false]);
+    }
+
+    #[test]
+    fn normalized_term_classifier_preserves_display_coverage() {
+        let words = ["ספר", "קונטרסים", "רמב\"ם", "תוס'", "Book"];
+        let options = [
+            "קידומות",
+            "סיומות",
+            "קידומות דקדוקיות",
+            "סיומות דקדוקיות",
+            "חלק ממילה",
+            "קידומות ארמיות",
+        ];
+        for word in words {
+            for option in options {
+                let flags = WordFlags::from_map(&HashMap::from([
+                    (option.to_string(), true),
+                    ("כתיב מלא/חסר".to_string(), true),
+                ]));
+                let plan = matcher_branches(word, &flags, &["חכם".into()]);
+                let display = plan
+                    .iter()
+                    .map(|(lead, root, trail)| format!("(?:{lead})(?:{root})(?:{trail})"))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let display = regex::RegexBuilder::new(&format!("\\A(?:{display})\\z"))
+                    .case_insensitive(true)
+                    .build()
+                    .unwrap();
+                let normalized = regex::RegexBuilder::new(&normalized_term_coverage_pattern(&plan))
+                    .case_insensitive(true)
+                    .build()
+                    .unwrap();
+                for term in display_terms(word, &flags, &["חכם".into()]) {
+                    for prefix in ["", "ה", "ד", "אב", "אבגדה"] {
+                        for suffix in ["", "א", "ים", "אב", "אבגדהוז"] {
+                            let term = format!("{prefix}{term}{suffix}");
+                            let normalized_term = normalize_for_index(&term);
+                            assert_eq!(
+                                display.is_match(&normalized_term),
+                                normalized.is_match(&normalized_term),
+                                "word={word}, option={option}, term={normalized_term}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_keeps_the_old_typo_allowance_when_spelling_fills_its_budget() {
+        let word = "קונטרסים";
+        let options = HashMap::from([(
+            format!("{word}_0"),
+            ["קידומות", "סיומות", "שגיאות כתיב", "כתיב מלא/חסר"]
+                .iter()
+                .map(|o| (o.to_string(), true))
+                .collect(),
+        )]);
+        let letters: Vec<char> = "אבגדהוזחטיכלמנסעפצקרשת".chars().collect();
+        let mut terms = Vec::new();
+        for a in &letters {
+            for b in &letters {
+                terms.push(format!("כונטרסים{a}{b}"));
+            }
+        }
+        terms.extend(["כונטרסים".into(), "קונטרשים".into()]);
+        let old = build_terms_display_pattern(&terms, word, MAX_DISPLAY_PATTERN_CHARS);
+        let old = regex::Regex::new(&format!("\\A(?:{old})\\z")).unwrap();
+        let hl = build_display_highlight_from_terms(
+            word,
+            0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            &[terms.clone()],
+            false,
+        )
+        .unwrap();
+        // Two independent bounded sources, including alternation frames.
+        assert!(hl.word_patterns[0].chars().count() <= 2 * MAX_DISPLAY_PATTERN_CHARS + 128);
+        for term in terms.iter().filter(|t| old.is_match(t)) {
+            assert!(
+                !hl.matcher.find_matches(term, &[]).is_empty(),
+                "lost prior typo: {term}"
+            );
+        }
+        for text in ["הקונטרסים", "הקונטרסימא", "כונטרסים", "קונטרשים"]
+        {
+            assert!(
+                !hl.matcher.find_matches(text, &[]).is_empty(),
+                "lost form: {text}"
+            );
+        }
     }
 
     #[test]
@@ -1358,12 +1854,14 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &[Vec::new(), vec!["עולם".to_string()]],
+            false,
         )
         .unwrap();
         assert_eq!(hl.word_patterns.len(), 2);
         assert_eq!(hl.word_patterns[0], charwise("שלום"));
         assert_eq!(hl.word_patterns[1], charwise("עולם"));
-        assert!(hl.combined_pattern.contains(&*WORD_SEPARATOR));
+        assert_eq!(hl.combined_pattern, "(?!)");
+        assert_eq!(hl.matcher.find_matches("שלום עולם", &[]).len(), 1);
     }
 
     #[test]
@@ -1377,10 +1875,12 @@ mod tests {
             &HashMap::new(),
             &options,
             &[],
+            false,
         )
         .unwrap();
         let query_shape =
-            build_display_highlight("שלום", 0, &HashMap::new(), &HashMap::new(), &options).unwrap();
+            build_display_highlight("שלום", 0, &HashMap::new(), &HashMap::new(), &options, false)
+                .unwrap();
         assert_eq!(from_terms.combined_pattern, query_shape.combined_pattern);
         assert_eq!(
             from_terms.word_boundary_eligible,
@@ -1393,9 +1893,15 @@ mod tests {
         // A word made of optional letters explodes 2^n in the old Dart code;
         // here the branch count must respect the spelling budget.
         let options = options_for("ויוויוויו", 0, "כתיב מלא/חסר");
-        let hl =
-            build_display_highlight("ויוויוויו", 0, &HashMap::new(), &HashMap::new(), &options)
-                .unwrap();
+        let hl = build_display_highlight(
+            "ויוויוויו",
+            0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &options,
+            false,
+        )
+        .unwrap();
         let branch_count = hl.word_patterns[0].matches('|').count() + 1;
         assert!(branch_count <= MAX_SPELLING_BRANCHES);
     }

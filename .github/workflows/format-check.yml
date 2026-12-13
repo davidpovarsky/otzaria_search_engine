@@ -1,8 +1,9 @@
 name: Format Check
 
-# רץ אחרי כל קומיט (push לכל ענף) וגם ב-Pull Requests.
+# רץ ב-push ל-refactor וב-Pull Requests; ענף בלי PR — הרצה ידנית (workflow_dispatch).
 on:
   push:
+    branches: [refactor]
   pull_request:
   workflow_dispatch:
 
@@ -14,15 +15,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ci-scripts:
+    name: CI runner regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 -m unittest discover -s test/ci -v
+
   dart-format:
     name: Dart format
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: subosito/flutter-action@v2
         with:
+          # Pin formatter, analyzer and hooks_runner together.
           channel: stable
+          flutter-version: 3.47.7
+          cache: true
+
+      - name: Validate Android runner arguments with the real Flutter CLI
+        run: bash tool/ci/android_integration.sh check
 
       # pub get חיוני: סגנון ה-formatter (short/tall) נקבע לפי גרסת השפה
       # שנפתרת מ-pubspec/.dart_tool. בלי resolution ה-formatter נופל לברירת
@@ -35,15 +50,14 @@ jobs:
         working-directory: example
         run: flutter pub get
 
-      # בודק רק את קוד החבילה (לא cargokit ה-vendored).
       - name: dart format --set-exit-if-changed
-        run: dart format --output=none --set-exit-if-changed lib example tool
+        run: dart format --output=none --set-exit-if-changed lib example tool hook
 
   line-endings:
     name: Line endings (no CRLF)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # נכשל אם קובץ טקסט מנוהל מכיל CRLF — בדיוק הבעיה שפרסום ממחשב Windows יוצר.
       # *.bat / *.cmd מוחרגים כי הם חייבים CRLF (ראו .gitattributes).
@@ -64,7 +78,7 @@ jobs:
     name: Rust format (rustfmt)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
