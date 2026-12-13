@@ -63,7 +63,7 @@ fn any_order_search(engine: &SearchEngine) -> Result<Vec<SearchResult>> {
     engine.search_advanced(
         "אלהים ברא".into(),
         String::new(),
-        vec!["/order/book".into()],
+        vec![],
         10,
         0,
         0,
@@ -83,6 +83,8 @@ fn any_order_search(engine: &SearchEngine) -> Result<Vec<SearchResult>> {
         None,
         None,
         Some(true),
+        None,
+        None,
         None,
     )
 }
@@ -127,6 +129,7 @@ fn search_while_primer_owns_term_work(threads: usize) {
                     HashMap::new(),
                     HashMap::new(),
                     Some(true),
+                    None,
                     None,
                 )
             });
