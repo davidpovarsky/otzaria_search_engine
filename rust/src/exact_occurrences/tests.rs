@@ -120,7 +120,16 @@ fn quote_free_synonym_positions_are_not_double_counted() {
     let (mut engine, _dir) = engine();
     add(&mut engine, 1, "/book/1", "רמב\"ם רמב״ם רמבם", &[]);
     engine.commit().unwrap();
-    assert_eq!(count(&engine, "רמבם", &[]).occurrences, 3);
+    let exact = count(&engine, "רמבם", &[]);
+    assert_eq!(exact.occurrences, 3);
+    assert_eq!(exact.matching_live_documents, 1);
+    assert_eq!(exact.work.visited_candidate_documents, 1);
+    let mut limits = ExactOccurrenceLimits::default();
+    limits.max_positions_per_document = 2;
+    assert!(matches!(
+        engine.count_exact_token_occurrences("רמבם", &[], &limited(limits)),
+        Err(ExactOccurrenceError::BudgetExceeded(ExactOccurrenceBudget::PositionsPerDocument))
+    ));
     assert_eq!(count(&engine, "רמב״ם", &[]).occurrences, 2);
 }
 

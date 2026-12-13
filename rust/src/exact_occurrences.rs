@@ -296,6 +296,10 @@ fn count_on_snapshot_observed(
             ExactOccurrenceBudget::Segments,
         ));
     }
+    // Schema 6+ moved quote-free twins out of the index. Resolve them
+    // through the same dictionary expansion as the native exact query.
+    let terms = crate::quote_expansion::spelling_terms(searcher, term.field(), &[&analyzed_token])?;
+    control.check()?;
     let weight = query.weight(EnableScoring::disabled_from_searcher(searcher))?;
     control.check()?;
     let mut work = ExactOccurrenceWork::default();
@@ -307,17 +311,38 @@ fn count_on_snapshot_observed(
         control.check()?;
         work.visited_segments += 1;
         let inverted = reader.inverted_index(term.field())?;
-        let Some(mut postings) =
-            inverted.read_postings(&term, IndexRecordOption::WithFreqsAndPositions)?
-        else {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut streams = Vec::new();
+        let mut pending = BinaryHeap::new();
+        for spelling in &terms {
             control.check()?;
+            if let Some(postings) = inverted.read_postings(
+                spelling, IndexRecordOption::WithFreqsAndPositions,
+            )? {
+                if postings.doc() != TERMINATED {
+                    pending.push(Reverse((postings.doc(), streams.len())));
+                    streams.push(postings);
+                }
+            }
+        }
+        if pending.is_empty() {
             continue;
-        };
+        }
         let mut scorer = weight.scorer(reader, 1.0)?;
-        control.check()?;
-
-        while postings.doc() != TERMINATED {
+        let mut matching = Vec::new();
+        while let Some(Reverse((doc, first))) = pending.pop() {
             control.check()?;
+            matching.clear();
+            matching.push(first);
+            while let Some(&Reverse((next, index))) = pending.peek() {
+                if next != doc {
+                    break;
+                }
+                control.check()?;
+                pending.pop();
+                matching.push(index);
+            }
             work.visited_candidate_documents = work
                 .visited_candidate_documents
                 .checked_add(1)
@@ -327,7 +352,6 @@ fn count_on_snapshot_observed(
                     ExactOccurrenceBudget::CandidateDocuments,
                 ));
             }
-            let doc = postings.doc();
             // Scorers do not remove tombstones. Match Tantivy's original
             // collector rule explicitly before looking at any positions.
             if reader
@@ -344,9 +368,14 @@ fn count_on_snapshot_observed(
                     break;
                 }
                 if scorer.doc() == doc {
-                    let raw_frequency = postings.term_freq();
-                    if raw_frequency == 0 {
-                        return Err(ExactOccurrenceError::InvalidPositions);
+                    let mut raw_frequency = 0u32;
+                    for &index in &matching {
+                        let frequency = streams[index].term_freq();
+                        if frequency == 0 {
+                            return Err(ExactOccurrenceError::InvalidPositions);
+                        }
+                        raw_frequency = raw_frequency.checked_add(frequency)
+                            .ok_or(ExactOccurrenceError::CountOverflow)?;
                     }
                     if raw_frequency > control.limits.max_positions_per_document {
                         return Err(ExactOccurrenceError::BudgetExceeded(
@@ -364,7 +393,18 @@ fn count_on_snapshot_observed(
                     }
                     // Check frequency before allocation. Counting its value
                     // directly would double count duplicate stacked positions.
-                    postings.positions(&mut positions);
+                    positions.clear();
+                    for &index in &matching {
+                        control.check()?;
+                        let start = positions.len();
+                        streams[index].append_positions_with_offset(0, &mut positions);
+                        if !positions[start..].is_sorted() {
+                            return Err(ExactOccurrenceError::InvalidPositions);
+                        }
+                    }
+                    if matching.len() > 1 {
+                        positions.sort_unstable();
+                    }
                     control.check()?;
                     if positions.len() != raw_frequency as usize {
                         return Err(ExactOccurrenceError::PositionsUnavailable);
@@ -396,7 +436,13 @@ fn count_on_snapshot_observed(
                     control.check()?;
                 }
             }
-            postings.advance();
+            for &index in &matching {
+                control.check()?;
+                let next = streams[index].advance();
+                if next != TERMINATED {
+                    pending.push(Reverse((next, index)));
+                }
+            }
             control.check()?;
         }
     }
