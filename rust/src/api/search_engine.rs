@@ -13220,6 +13220,17 @@ impl SearchEngine {
     /// Returns the mapping's revision, which grows on every change; the same mapping again
     /// changes nothing. A `file_path` given twice is an error, and the mapping is kept.
     pub fn set_book_order(&self, entries: Vec<BookOrderEntry>) -> Result<u64> {
+        self.write_book_order(entries, false)
+    }
+
+    /// Apply only changed books from an incremental native import. Retain all
+    /// other placements under the same interprocess lock as set_book_order.
+    #[frb(ignore)]
+    pub fn merge_book_order(&self, entries: Vec<BookOrderEntry>) -> Result<u64> {
+        self.write_book_order(entries, true)
+    }
+
+    fn write_book_order(&self, entries: Vec<BookOrderEntry>, merge: bool) -> Result<u64> {
         self.ensure_write_access()?;
         let mut places = HashMap::with_capacity(entries.len());
         for entry in entries {
@@ -13245,6 +13256,11 @@ impl SearchEngine {
             is_blocking: true,
         })?;
         let mut mapping = OrderMapping::load(&self.index_path);
+        if merge {
+            for (path, place) in &mapping.places {
+                places.entry(path.clone()).or_insert(*place);
+            }
+        }
         if mapping.places != places {
             mapping.revision = mapping
                 .revision
