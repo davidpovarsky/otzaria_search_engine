@@ -16,7 +16,7 @@ fn engine() -> (SearchEngine, TempDir) {
 
 fn add(engine: &mut SearchEngine, id: u64, book: &str, text: &str, extra: &[&str]) {
     engine
-        .add_document(
+        .add_document_at(
             id,
             "test title",
             "test ref",
@@ -78,7 +78,7 @@ fn repeated_token_counts_positions_while_original_api_stays_document_count() {
     assert_eq!(result.proof.live_index_documents, 1);
     assert_eq!(
         engine
-            .count_exact("משה".into(), vec!["/book/1".into()], false, false)
+            .count_exact("משה".into(), vec!["/book/1".into()], false, false, None, None, None)
             .unwrap(),
         1,
         "the pre-existing API deliberately retains matching-document semantics",
@@ -154,6 +154,9 @@ fn original_facet_or_within_dimension_and_and_between_dimensions() {
             result.proof.requested_facets.clone(),
             false,
             false,
+            None,
+            None,
+            None,
         )
         .unwrap();
     assert_eq!(u64::from(original_docs), result.matching_live_documents);
@@ -393,7 +396,7 @@ fn add_positions(
                 .collect(),
         },
     );
-    writer.add_document(document).unwrap();
+    writer.add_document_at(document).unwrap();
 }
 
 fn raw_count(

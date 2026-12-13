@@ -14869,7 +14869,7 @@ impl SearchEngine {
         requested_facets.sort_unstable();
         requested_facets.dedup();
         let (original_query, truncated) = self.build_exact_query(
-            query, &requested_facets, &VocalizedFlags::new(false, false),
+            query, &requested_facets, &SearchText::new(false, false), &Arc::default(),
         ).map_err(|error| ExactOccurrenceError::Engine(error.to_string()))?;
         if truncated {
             return Err(ExactOccurrenceError::PositionsUnavailable);
