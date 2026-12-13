@@ -862,3 +862,6 @@ fingerprints. Only official `id:<bookId>` text books are rebuilt; live PDFs or e
 missing catalogue positions, a mismatched DB version/schema or changed source text stop the
 build. Catalogue-only entries without indexed documents are preserved in the order mapping.
 The tool needs bundled SQLite and semantic integration; it loads no model or ONNX Runtime.
+
+
+[מפת הקוד · Project code atlas](CODE_ATLAS.md)
