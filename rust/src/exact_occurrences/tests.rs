@@ -396,7 +396,7 @@ fn add_positions(
                 .collect(),
         },
     );
-    writer.add_document_at(document).unwrap();
+    writer.add_document(document).unwrap();
 }
 
 fn raw_count(
