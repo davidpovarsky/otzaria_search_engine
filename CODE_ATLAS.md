@@ -1,5 +1,58 @@
 # מנוע החיפוש של אוצריא
 
+<!-- code-atlas-live-sync-20261221 -->
+## קטלוג חי לענף הנוכחי (`sqc/engine-refactor-20261213-4af3`)
+
+- **מאגר:** `davidpovarsky/otzaria_search_engine` · **ענף:** `sqc/engine-refactor-20261213-4af3` · **בסיס מסונכרן:** `579a176ff356` · **תאריך סנכרון:** `2026-12-21`
+- **סה״כ נתיבים במעקב (אחרי ניקיון):** `459` · **תיקיות קוד:** `33`
+- **קבצי הקטלוג החי:** [תיקיות מימוש](.github/code-atlas/current/MODULES.md) · [עץ מלא](.github/code-atlas/current/TREE.txt) · [מפתח נתיבים](.github/code-atlas/current/paths.tsv) · [הצהרות קוד](.github/code-atlas/current/symbols.tsv)
+- **כללי נקיות וראיות:** [`EVIDENCE_ARCHIVE.md`](EVIDENCE_ARCHIVE.md) · [`.github/workflows/evidence-hygiene-guard.yml`](.github/workflows/evidence-hygiene-guard.yml)
+
+### עץ ברמה העליונה (sqc/engine-refactor-20261213-4af3)
+
+```text
+  .clineignore
+  .gitattributes
+  .githooks/  (1)
+  .github/  (11)
+  .gitignore
+  .metadata
+  AGENTS.md
+  API_DOCUMENTATION.md
+  CHANGELOG.md
+  CLAUDE.md
+  CODE_ATLAS.md
+  EVIDENCE_ARCHIVE.md
+  LICENSE
+  MAGIC_DICTIONARY_INTEGRATION.md
+  README.md
+  analysis_options.yaml
+  doc/  (13)
+  example/  (122)
+  flutter_rust_bridge.yaml
+  hook/  (1)
+  lib/  (19)
+  pubspec.yaml
+  rust/  (233)
+  test/  (19)
+  test_driver/  (1)
+  tool/  (23)
+```
+
+### התפלגות נתיבים (sqc/engine-refactor-20261213-4af3)
+
+| סוג משוער | כמות | דוגמאות |
+|---|---:|---|
+| מימוש | 142 | `example/ios/Runner/AppDelegate.swift` · `example/ios/Runner/Runner-Bridging-Header.h` |
+| משאבים ונכסים | 129 | `.clineignore` · `.gitattributes` |
+| בדיקות | 84 | `example/ios/RunnerTests/RunnerTests.swift` · `example/macos/RunnerTests/RunnerTests.swift` |
+| בנייה וכלים | 42 | `.github/workflows/evidence-hygiene-guard.yml` · `.github/workflows/format-check.yml` |
+| שירותים וליבה | 33 | `example/android/app/src/main/kotlin/com/example/search_engine_example/MainActivity.kt` · `lib/otzaria_search_engine.dart` |
+| תיעוד | 22 | `AGENTS.md` · `API_DOCUMENTATION.md` |
+| מודלים וחוזים | 6 | `rust/core/validation/2026-11-07-rebase/host-contracts-semantic-integration.log.gz` · `rust/core/validation/2026-11-07-rebase/host-contracts.log.gz` |
+| מסכים וממשק | 1 | `example/ios/Runner/Base.lproj/LaunchScreen.storyboard` |
+<!-- /code-atlas-live-sync-20261221 -->
+
 [תיקיות מימוש](.github/code-atlas/MODULES.md) · [עץ מלא](.github/code-atlas/TREE.txt) · [מפתח נתיבים](.github/code-atlas/paths.tsv) · [הצהרות נבחרות](.github/code-atlas/symbols.tsv)
 
 **בחירת גרסה** · המדריך להלן מתייחס לענף ברירת המחדל `refactor`. לפני עריכה השוו את ענף העבודה ואת מזהה הגרסה. המפה מתעדת את מבנה הפרויקט ואינה מעניקה הרשאות כתיבה.

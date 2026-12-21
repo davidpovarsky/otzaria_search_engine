@@ -1,0 +1,460 @@
+path	size	category
+.clineignore	583	משאבים ונכסים
+.gitattributes	403	משאבים ונכסים
+.githooks/pre-commit	2158	משאבים ונכסים
+.github/workflows/evidence-hygiene-guard.yml	3799	בנייה וכלים
+.github/workflows/format-check.yml	2825	בנייה וכלים
+.github/workflows/native-assets.yml	19396	בנייה וכלים
+.github/workflows/precompiled-binaries.yml	5197	בנייה וכלים
+.github/workflows/publish-pub-dev.yml	4475	בנייה וכלים
+.github/workflows/release-tag.yml	3726	בנייה וכלים
+.github/workflows/rust-quality.yml	29214	בנייה וכלים
+.github/workflows/search-release-gate.yml	2274	בנייה וכלים
+.github/workflows/windows-corpus-benchmark.yml	2698	בנייה וכלים
+.github/workflows/windows-corpus-controls.yml	1002	בנייה וכלים
+.github/workflows/windows-symbols.yml	2608	בנייה וכלים
+.gitignore	1180	משאבים ונכסים
+.metadata	1567	משאבים ונכסים
+AGENTS.md	2265	תיעוד
+API_DOCUMENTATION.md	71464	תיעוד
+CHANGELOG.md	176267	תיעוד
+CLAUDE.md	2265	תיעוד
+CODE_ATLAS.md	10269	תיעוד
+EVIDENCE_ARCHIVE.md	1273	תיעוד
+LICENSE	1064	משאבים ונכסים
+MAGIC_DICTIONARY_INTEGRATION.md	32342	תיעוד
+README.md	61810	תיעוד
+analysis_options.yaml	301	בנייה וכלים
+doc/benchmarks/windows-corpus-2996/README.md	14885	תיעוד
+doc/benchmarks/windows-corpus-2996/earlier-runs.json	2451	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/hashes.json	1576	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/latency.csv	12300	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/launch-summary.json	11671	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/launches.csv	5532	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/overlap-witnesses.json	14975	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/paired-rounds.csv	1849	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/raw-run-46866995204.zip	2442043	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/result-fingerprints.json	5209	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/run-provenance.json	14008	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/sampling-coverage.json	14000	משאבים ונכסים
+doc/benchmarks/windows-corpus-2996/summary.json	99123	משאבים ונכסים
+example/.gitignore	691	משאבים ונכסים
+example/README.md	591	תיעוד
+example/analysis_options.yaml	1533	בנייה וכלים
+example/android/.gitignore	285	משאבים ונכסים
+example/android/app/build.gradle	1896	משאבים ונכסים
+example/android/app/src/debug/AndroidManifest.xml	378	משאבים ונכסים
+example/android/app/src/main/AndroidManifest.xml	2209	משאבים ונכסים
+example/android/app/src/main/kotlin/com/example/search_engine_example/MainActivity.kt	134	שירותים וליבה
+example/android/app/src/main/res/drawable-v21/launch_background.xml	438	משאבים ונכסים
+example/android/app/src/main/res/drawable/launch_background.xml	434	משאבים ונכסים
+example/android/app/src/main/res/mipmap-hdpi/ic_launcher.png	544	משאבים ונכסים
+example/android/app/src/main/res/mipmap-mdpi/ic_launcher.png	442	משאבים ונכסים
+example/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png	721	משאבים ונכסים
+example/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png	1031	משאבים ונכסים
+example/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png	1443	משאבים ונכסים
+example/android/app/src/main/res/values-night/styles.xml	995	משאבים ונכסים
+example/android/app/src/main/res/values/styles.xml	996	משאבים ונכסים
+example/android/app/src/profile/AndroidManifest.xml	378	משאבים ונכסים
+example/android/build.gradle	322	משאבים ונכסים
+example/android/gradle.properties	111	משאבים ונכסים
+example/android/gradle/wrapper/gradle-wrapper.properties	202	משאבים ונכסים
+example/android/settings.gradle	727	משאבים ונכסים
+example/integration_test/simple_test.dart	1291	משאבים ונכסים
+example/ios/.gitignore	569	משאבים ונכסים
+example/ios/Flutter/AppFrameworkInfo.plist	720	בנייה וכלים
+example/ios/Flutter/Debug.xcconfig	107	בנייה וכלים
+example/ios/Flutter/Release.xcconfig	109	בנייה וכלים
+example/ios/Podfile	1322	משאבים ונכסים
+example/ios/Runner.xcodeproj/project.pbxproj	23720	בנייה וכלים
+example/ios/Runner.xcodeproj/project.xcworkspace/contents.xcworkspacedata	135	משאבים ונכסים
+example/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist	238	בנייה וכלים
+example/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings	226	משאבים ונכסים
+example/ios/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme	3647	בנייה וכלים
+example/ios/Runner.xcworkspace/contents.xcworkspacedata	152	משאבים ונכסים
+example/ios/Runner.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist	238	בנייה וכלים
+example/ios/Runner.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings	226	משאבים ונכסים
+example/ios/Runner/AppDelegate.swift	404	מימוש
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Contents.json	2519	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png	10932	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-20x20@1x.png	295	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-20x20@2x.png	406	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-20x20@3x.png	450	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-29x29@1x.png	282	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-29x29@2x.png	462	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-29x29@3x.png	704	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-40x40@1x.png	406	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-40x40@2x.png	586	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-40x40@3x.png	862	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-60x60@2x.png	862	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-60x60@3x.png	1674	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-76x76@1x.png	762	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-76x76@2x.png	1226	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-83.5x83.5@2x.png	1418	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/LaunchImage.imageset/Contents.json	391	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/LaunchImage.imageset/LaunchImage.png	68	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/LaunchImage.imageset/LaunchImage@2x.png	68	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/LaunchImage.imageset/LaunchImage@3x.png	68	משאבים ונכסים
+example/ios/Runner/Assets.xcassets/LaunchImage.imageset/README.md	336	תיעוד
+example/ios/Runner/Base.lproj/LaunchScreen.storyboard	2377	מסכים וממשק
+example/ios/Runner/Base.lproj/Main.storyboard	1605	משאבים ונכסים
+example/ios/Runner/Info.plist	1661	בנייה וכלים
+example/ios/Runner/Runner-Bridging-Header.h	38	מימוש
+example/ios/RunnerTests/RunnerTests.swift	285	בדיקות
+example/lib/main.dart	610	משאבים ונכסים
+example/linux/.gitignore	18	משאבים ונכסים
+example/linux/CMakeLists.txt	5447	תיעוד
+example/linux/flutter/CMakeLists.txt	2815	תיעוד
+example/linux/flutter/generated_plugin_registrant.cc	161	משאבים ונכסים
+example/linux/flutter/generated_plugin_registrant.h	303	מימוש
+example/linux/flutter/generated_plugins.cmake	739	משאבים ונכסים
+example/linux/main.cc	180	משאבים ונכסים
+example/linux/my_application.cc	4450	משאבים ונכסים
+example/linux/my_application.h	388	מימוש
+example/macos/.gitignore	89	משאבים ונכסים
+example/macos/Flutter/Flutter-Debug.xcconfig	125	בנייה וכלים
+example/macos/Flutter/Flutter-Release.xcconfig	127	בנייה וכלים
+example/macos/Flutter/GeneratedPluginRegistrant.swift	147	מימוש
+example/macos/Podfile	1365	משאבים ונכסים
+example/macos/Runner.xcodeproj/project.pbxproj	26519	בנייה וכלים
+example/macos/Runner.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist	238	בנייה וכלים
+example/macos/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme	3707	בנייה וכלים
+example/macos/Runner.xcworkspace/contents.xcworkspacedata	152	משאבים ונכסים
+example/macos/Runner.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist	238	בנייה וכלים
+example/macos/Runner/AppDelegate.swift	214	מימוש
+example/macos/Runner/Assets.xcassets/AppIcon.appiconset/Contents.json	1291	משאבים ונכסים
+example/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_1024.png	102994	משאבים ונכסים
+example/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_128.png	5680	משאבים ונכסים
+example/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_16.png	520	משאבים ונכסים
+example/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_256.png	14142	משאבים ונכסים
+example/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_32.png	1066	משאבים ונכסים
+example/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_512.png	36406	משאבים ונכסים
+example/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_64.png	2218	משאבים ונכסים
+example/macos/Runner/Base.lproj/MainMenu.xib	23729	משאבים ונכסים
+example/macos/Runner/Configs/AppInfo.xcconfig	627	בנייה וכלים
+example/macos/Runner/Configs/Debug.xcconfig	77	בנייה וכלים
+example/macos/Runner/Configs/Release.xcconfig	79	בנייה וכלים
+example/macos/Runner/Configs/Warnings.xcconfig	580	בנייה וכלים
+example/macos/Runner/DebugProfile.entitlements	348	בנייה וכלים
+example/macos/Runner/Info.plist	1060	בנייה וכלים
+example/macos/Runner/MainFlutterWindow.swift	388	מימוש
+example/macos/Runner/Release.entitlements	240	בנייה וכלים
+example/macos/RunnerTests/RunnerTests.swift	290	בדיקות
+example/pubspec.lock	11352	משאבים ונכסים
+example/pubspec.yaml	4318	בנייה וכלים
+example/windows/.gitignore	291	משאבים ונכסים
+example/windows/CMakeLists.txt	4178	תיעוד
+example/windows/flutter/CMakeLists.txt	3742	תיעוד
+example/windows/flutter/generated_plugin_registrant.cc	164	משאבים ונכסים
+example/windows/flutter/generated_plugin_registrant.h	302	מימוש
+example/windows/flutter/generated_plugins.cmake	743	משאבים ונכסים
+example/windows/runner/CMakeLists.txt	1796	תיעוד
+example/windows/runner/Runner.rc	3081	משאבים ונכסים
+example/windows/runner/flutter_window.cpp	2122	מימוש
+example/windows/runner/flutter_window.h	928	מימוש
+example/windows/runner/main.cpp	1274	מימוש
+example/windows/runner/resource.h	432	מימוש
+example/windows/runner/resources/app_icon.ico	33772	משאבים ונכסים
+example/windows/runner/runner.exe.manifest	874	משאבים ונכסים
+example/windows/runner/utils.cpp	1797	מימוש
+example/windows/runner/utils.h	672	מימוש
+example/windows/runner/win32_window.cpp	8534	מימוש
+example/windows/runner/win32_window.h	3522	מימוש
+flutter_rust_bridge.yaml	697	בנייה וכלים
+hook/build.dart	260	משאבים ונכסים
+lib/otzaria_search_engine.dart	602	שירותים וליבה
+lib/src/hook/cargo_build.dart	10372	משאבים ונכסים
+lib/src/hook/crate_hash.dart	2701	משאבים ונכסים
+lib/src/hook/ios_deployment_target.dart	2216	משאבים ונכסים
+lib/src/hook/native_build.dart	3250	משאבים ונכסים
+lib/src/hook/package_build.dart	1291	משאבים ונכסים
+lib/src/hook/precompiled.dart	4787	משאבים ונכסים
+lib/src/hook/rust_target.dart	2468	משאבים ונכסים
+lib/src/rust/api/benchmark.dart	4620	שירותים וליבה
+lib/src/rust/api/build_info.dart	881	שירותים וליבה
+lib/src/rust/api/diagnostic_test.dart	417	שירותים וליבה
+lib/src/rust/api/diagnostics.dart	1497	שירותים וליבה
+lib/src/rust/api/focused_benchmark.dart	423	שירותים וליבה
+lib/src/rust/api/library_indexing.dart	7681	שירותים וליבה
+lib/src/rust/api/search_engine.dart	235310	שירותים וליבה
+lib/src/rust/api/search_lexicons.dart	2609	שירותים וליבה
+lib/src/rust/frb_generated.dart	750856	משאבים ונכסים
+lib/src/rust/frb_generated.io.dart	101624	משאבים ונכסים
+lib/src/rust/frb_generated.web.dart	91536	משאבים ונכסים
+pubspec.yaml	1225	בנייה וכלים
+rust/.clineignore	52	משאבים ונכסים
+rust/.gitignore	21	משאבים ונכסים
+rust/Cargo.lock	65239	משאבים ונכסים
+rust/Cargo.toml	9000	בנייה וכלים
+rust/build.rs	1946	מימוש
+rust/core/Cargo.toml	791	בנייה וכלים
+rust/core/README.md	10182	תיעוד
+rust/core/VALIDATION.md	7629	תיעוד
+rust/core/src/lib.rs	713	מימוש
+rust/core/tests/existing_index.rs	3548	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/README.md	2007	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/expected.json	25187	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/generate.rs	1969	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/.managed.json	746	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/.tantivy-meta.lock	0	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/.tantivy-writer.lock	0	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/0e8db19285de40388299d3f5598d9b87.fast	643	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/0e8db19285de40388299d3f5598d9b87.fieldnorm	113	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/0e8db19285de40388299d3f5598d9b87.idx	179	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/0e8db19285de40388299d3f5598d9b87.pos	133	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/0e8db19285de40388299d3f5598d9b87.store	201	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/0e8db19285de40388299d3f5598d9b87.term	757	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/814f67eb608b49928662a2ae95cfbfd3.fast	967	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/814f67eb608b49928662a2ae95cfbfd3.fieldnorm	125	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/814f67eb608b49928662a2ae95cfbfd3.idx	253	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/814f67eb608b49928662a2ae95cfbfd3.pos	161	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/814f67eb608b49928662a2ae95cfbfd3.store	319	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/814f67eb608b49928662a2ae95cfbfd3.term	1204	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/8d00bb5fd5da48aa8643c3a1659bf5a0.fast	642	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/8d00bb5fd5da48aa8643c3a1659bf5a0.fieldnorm	113	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/8d00bb5fd5da48aa8643c3a1659bf5a0.idx	179	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/8d00bb5fd5da48aa8643c3a1659bf5a0.pos	133	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/8d00bb5fd5da48aa8643c3a1659bf5a0.store	203	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/8d00bb5fd5da48aa8643c3a1659bf5a0.term	762	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/meta.json	4797	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/otzaria_book_numbers.json	15	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/otzaria_book_order.json	207	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/otzaria_book_order.lock	0	בדיקות
+rust/core/tests/fixtures/canonical-7.0.1/index/otzaria_index_meta.json	270	בדיקות
+rust/core/tests/read_only.rs	17432	בדיקות
+rust/core/tests/support/contract.rs	5884	בדיקות
+rust/core/tests/writer_lifecycle.rs	1876	בדיקות
+rust/core/validation/2026-11-05.md	9095	תיעוד
+rust/core/validation/2026-11-07-rebase/README.md	4776	תיעוד
+rust/core/validation/2026-11-07-rebase/cold-primer-concurrency.log.gz	801	משאבים ונכסים
+rust/core/validation/2026-11-07-rebase/diff-check.log.gz	20	משאבים ונכסים
+rust/core/validation/2026-11-07-rebase/existing-target-attempt.json	827	משאבים ונכסים
+rust/core/validation/2026-11-07-rebase/existing-target-build-failure.log.gz	319	משאבים ונכסים
+rust/core/validation/2026-11-07-rebase/facade-clippy.log.gz	1483	משאבים ונכסים
+rust/core/validation/2026-11-07-rebase/formatting.log.gz	20	משאבים ונכסים
+rust/core/validation/2026-11-07-rebase/host-contracts-semantic-integration.log.gz	1622	מודלים וחוזים
+rust/core/validation/2026-11-07-rebase/host-contracts.log.gz	3189	מודלים וחוזים
+rust/core/validation/2026-11-07-rebase/manifest.json	4392	משאבים ונכסים
+rust/core/validation/2026-11-07-rebase/source-proof.json	2523	משאבים ונכסים
+rust/core/validation/2026-11-07-rebase/term-scan-contracts.log.gz	965	מודלים וחוזים
+rust/core/validation/2026-11-07-rebase/work-gate-contracts.log.gz	847	מודלים וחוזים
+rust/core/validation/2026-11-07/facade-clippy.log.gz	482	משאבים ונכסים
+rust/core/validation/2026-11-07/flutter-bridge-compile.log.gz	718	שירותים וליבה
+rust/core/validation/2026-11-07/formatting.log.gz	20	משאבים ונכסים
+rust/core/validation/2026-11-07/headless-engine.log.gz	74155	שירותים וליבה
+rust/core/validation/2026-11-07/host-contracts-semantic-integration.log.gz	1608	מודלים וחוזים
+rust/core/validation/2026-11-07/host-contracts.log.gz	1620	מודלים וחוזים
+rust/core/validation/2026-11-07/host-sqlite-bridge-compile.log.gz	206	שירותים וליבה
+rust/core/validation/2026-11-07/manifest.json	4308	משאבים ונכסים
+rust/core/validation/2026-11-07/runtime-dependencies.log.gz	1807	שירותים וליבה
+rust/core/validation/2026-11-07/writer-shutdown.log.gz	403	משאבים ונכסים
+rust/examples/benchmark_example.rs	2811	מימוש
+rust/examples/phrase_query_performance.rs	7559	מימוש
+rust/examples/semantic_recipe_fixtures.rs	250	מימוש
+rust/resources/hallucination_blacklist.tsv	548	משאבים ונכסים
+rust/src/allocation_counter.rs	5307	מימוש
+rust/src/api/benchmark.rs	23176	שירותים וליבה
+rust/src/api/build_info.rs	4991	שירותים וליבה
+rust/src/api/diagnostic_test.rs	3450	שירותים וליבה
+rust/src/api/diagnostics.rs	1321	שירותים וליבה
+rust/src/api/focused_benchmark.rs	3877	שירותים וליבה
+rust/src/api/lexical_checkpoint_tests.rs	9096	שירותים וליבה
+rust/src/api/library_indexing.rs	5692	שירותים וליבה
+rust/src/api/mod.rs	186	שירותים וליבה
+rust/src/api/query_plan.rs	36155	שירותים וליבה
+rust/src/api/query_plan_tests.rs	37692	שירותים וליבה
+rust/src/api/request_limits_tests.rs	13132	שירותים וליבה
+rust/src/api/search_concurrency_tests.rs	7097	שירותים וליבה
+rust/src/api/search_engine.rs	1039751	שירותים וליבה
+rust/src/api/search_engine_tests.rs	619497	שירותים וליבה
+rust/src/api/search_lexicons.rs	9581	שירותים וליבה
+rust/src/api/search_responsiveness_tests.rs	53087	שירותים וליבה
+rust/src/api/semantic_issue106_tests.rs	19684	שירותים וליבה
+rust/src/api/semantic_line_range_tests.rs	18276	שירותים וליבה
+rust/src/attached_text_tests.rs	15983	מימוש
+rust/src/bin/benchmark_cli.rs	10878	מימוש
+rust/src/bin/build_semantic_artifact.rs	11229	מימוש
+rust/src/bin/build_semantic_index.rs	1854	מימוש
+rust/src/bin/export_semantic_plan.rs	7924	מימוש
+rust/src/bin/pack_semantic_artifact.rs	1034	מימוש
+rust/src/bin/validate_semantic_vectors.rs	40368	מימוש
+rust/src/bold_search_tests.rs	35585	מימוש
+rust/src/bold_text.rs	40050	מימוש
+rust/src/book_order.rs	26936	מימוש
+rust/src/book_order_bench.rs	9566	מימוש
+rust/src/book_order_tests.rs	38229	מימוש
+rust/src/corpus_performance.rs	34258	מימוש
+rust/src/cross_line.rs	75681	מימוש
+rust/src/cross_line_tests.rs	39201	מימוש
+rust/src/derived_columns.rs	2648	מימוש
+rust/src/display_highlight.rs	82439	מימוש
+rust/src/doc_store.rs	6745	שירותים וליבה
+rust/src/external_text_tests.rs	121941	מימוש
+rust/src/first_hit.rs	4457	מימוש
+rust/src/frb_generated.rs	846926	מימוש
+rust/src/gap_phrase.rs	55313	מימוש
+rust/src/hebrew_query.rs	239846	מימוש
+rust/src/hebrew_tokenizer.rs	50411	מימוש
+rust/src/highlight_cache.rs	23977	מימוש
+rust/src/highlight_matcher.rs	48485	מימוש
+rust/src/hydration.rs	14243	מימוש
+rust/src/hydration_tests.rs	17719	מימוש
+rust/src/id_lookup.rs	11878	מימוש
+rust/src/index_directory.rs	21192	מימוש
+rust/src/index_directory/retired_segments.rs	7900	מימוש
+rust/src/indexing_buffers.rs	23482	מימוש
+rust/src/indexing_diagnostics.rs	8050	מימוש
+rust/src/indexing_parity_tests.rs	9716	מימוש
+rust/src/inline_notes.rs	25232	מימוש
+rust/src/lexical_cancellation.rs	19296	מימוש
+rust/src/lexicons.rs	27056	מימוש
+rust/src/lib.rs	6682	מימוש
+rust/src/library_indexing.rs	28686	מימוש
+rust/src/library_indexing_tests.rs	74966	מימוש
+rust/src/line_range_tests.rs	28085	מימוש
+rust/src/line_ranges.rs	15151	מימוש
+rust/src/line_source.rs	126108	מימוש
+rust/src/magic/blacklist.rs	2489	מימוש
+rust/src/magic/dictionary.rs	27797	מימוש
+rust/src/magic/mod.rs	1614	מימוש
+rust/src/magic/normalize.rs	11610	מימוש
+rust/src/memory_budget.rs	28083	מימוש
+rust/src/negative_query.rs	12694	מימוש
+rust/src/note_positions.rs	14988	מימוש
+rust/src/note_snippet_tests.rs	51869	מימוש
+rust/src/note_spans.rs	70757	מימוש
+rust/src/page_cache.rs	20141	מימוש
+rust/src/pdf_layout.rs	13517	מימוש
+rust/src/pdf_page_tests.rs	29838	מימוש
+rust/src/perf_manifest.rs	22802	מימוש
+rust/src/quality_bench.rs	13043	מימוש
+rust/src/quote_expansion.rs	35754	מימוש
+rust/src/quote_parity_tests.rs	15000	מימוש
+rust/src/request_limits.rs	6710	מימוש
+rust/src/request_trace.rs	17959	מימוש
+rust/src/search_cancellation.rs	6579	מימוש
+rust/src/search_quality_tests.rs	30583	מימוש
+rust/src/section_scope.rs	26205	מימוש
+rust/src/semantic_corpus.rs	69258	מימוש
+rust/src/semantic_errors.rs	58400	מימוש
+rust/src/semantic_highlight.rs	19685	מימוש
+rust/src/semantic_index_builder.rs	18436	מימוש
+rust/src/semantic_index_builder_tests.rs	8988	מימוש
+rust/src/semantic_keys.rs	70940	מימוש
+rust/src/semantic_moves.rs	22198	מימוש
+rust/src/semantic_plan.rs	39234	מימוש
+rust/src/semantic_prep_golden_tests.rs	22879	מימוש
+rust/src/semantic_resolver.rs	200564	מימוש
+rust/src/semantic_resolver/ranges.rs	20787	מימוש
+rust/src/semantic_session.rs	32525	מימוש
+rust/src/semantic_source.rs	17446	מימוש
+rust/src/smart_query.rs	8632	מימוש
+rust/src/smart_search_bench.rs	73883	מימוש
+rust/src/sqlite_host.rs	7278	מימוש
+rust/src/term_automaton.rs	45302	מימוש
+rust/src/term_automaton_equivalence_tests.rs	46001	מימוש
+rust/src/user_books_text_tests.rs	11529	מימוש
+rust/src/user_regex.rs	125869	מימוש
+rust/src/user_regex_tests.rs	102535	מימוש
+rust/src/vocalized_snippet.rs	7395	מימוש
+rust/tests/build_semantic_artifact.rs	13030	בדיקות
+rust/tests/custom_spacing_fallback.rs	2727	בדיקות
+rust/tests/data/semantic_recipe_v4.json	23545	בדיקות
+rust/tests/export_semantic_plan.rs	25268	בדיקות
+rust/tests/index_writer_shutdown.rs	11464	בדיקות
+rust/tests/indexing_memory_probe.rs	12780	בדיקות
+rust/tests/indexing_throughput.rs	28543	בדיקות
+rust/tests/line_range_scope.rs	4373	בדיקות
+rust/tests/note_provenance_regressions.rs	4697	בדיקות
+rust/tests/pardes_live_onnx.rs	6302	בדיקות
+rust/tests/perf/regression_scenarios.json	3830	בדיקות
+rust/tests/perf/search_budgets.json	388	בדיקות
+rust/tests/pr45_highlight_regression.rs	3423	בדיקות
+rust/tests/pr45_qa_matrix.rs	9270	בדיקות
+rust/tests/regression_scenarios.rs	44265	בדיקות
+rust/tests/repo_hygiene.rs	2183	בדיקות
+rust/tests/semantic_artifact.rs	218619	בדיקות
+rust/tests/semantic_drift.rs	13804	בדיקות
+rust/tests/semantic_library_integration.rs	6483	בדיקות
+rust/tests/semantic_mock_integration.rs	44011	בדיקות
+rust/tests/semantic_onnx_errors.rs	15124	בדיקות
+rust/tests/semantic_onnx_model.rs	30647	בדיקות
+rust/tests/semantic_order.rs	19903	בדיקות
+rust/tests/semantic_query_aliases.rs	30536	בדיקות
+rust/tests/smart_search_quotes.rs	10245	בדיקות
+rust/tests/smart_search_quotes_integration.rs	14803	בדיקות
+rust/tests/support/semantic_mock.rs	2675	בדיקות
+rust/tests/tantivy_union_regression.rs	5523	בדיקות
+rust/tests/validate_semantic_vectors.rs	52431	בדיקות
+rust/tests/zero_limit_counts.rs	8175	בדיקות
+rust/vendor/tantivy-fst/COPYING	126	משאבים ונכסים
+rust/vendor/tantivy-fst/Cargo.toml	2006	בנייה וכלים
+rust/vendor/tantivy-fst/LICENSE-MIT	1113	משאבים ונכסים
+rust/vendor/tantivy-fst/README.md	1447	תיעוד
+rust/vendor/tantivy-fst/UNLICENSE	1211	משאבים ונכסים
+rust/vendor/tantivy-fst/benches/build.rs	2153	מימוש
+rust/vendor/tantivy-fst/benches/search.rs	3846	מימוש
+rust/vendor/tantivy-fst/src/automaton/mod.rs	10766	מימוש
+rust/vendor/tantivy-fst/src/error.rs	1183	מימוש
+rust/vendor/tantivy-fst/src/lib.rs	1862	מימוש
+rust/vendor/tantivy-fst/src/map.rs	38767	מימוש
+rust/vendor/tantivy-fst/src/raw/build.rs	15612	מימוש
+rust/vendor/tantivy-fst/src/raw/common_inputs.rs	6578	מימוש
+rust/vendor/tantivy-fst/src/raw/counting_writer.rs	1301	מימוש
+rust/vendor/tantivy-fst/src/raw/error.rs	4573	מימוש
+rust/vendor/tantivy-fst/src/raw/mod.rs	44941	מימוש
+rust/vendor/tantivy-fst/src/raw/node.rs	28793	מימוש
+rust/vendor/tantivy-fst/src/raw/ops.rs	23092	מימוש
+rust/vendor/tantivy-fst/src/raw/pack.rs	2056	מימוש
+rust/vendor/tantivy-fst/src/raw/registry.rs	8080	מימוש
+rust/vendor/tantivy-fst/src/raw/registry_minimal.rs	1428	מימוש
+rust/vendor/tantivy-fst/src/raw/tests.rs	29105	מימוש
+rust/vendor/tantivy-fst/src/regex/compile.rs	7298	מימוש
+rust/vendor/tantivy-fst/src/regex/dfa.rs	5395	מימוש
+rust/vendor/tantivy-fst/src/regex/error.rs	2831	מימוש
+rust/vendor/tantivy-fst/src/regex/mod.rs	4564	מימוש
+rust/vendor/tantivy-fst/src/regex/sparse.rs	774	מימוש
+rust/vendor/tantivy-fst/src/stream.rs	5733	מימוש
+test/any_order_ffi_test.dart	4252	בדיקות
+test/bold_search_ffi_test.dart	8117	בדיקות
+test/ci/test_adb_non_streaming.py	5669	בדיקות
+test/ci/test_android_integration.py	8241	בדיקות
+test/ci/test_measure_indexing_responsiveness.py	8716	בדיקות
+test/ci/test_perf_scenarios.py	7064	בדיקות
+test/close_index_writer_ffi_test.dart	5221	בדיקות
+test/cross_line_ffi_test.dart	5028	בדיקות
+test/display_highlight_pattern_test.dart	19329	בדיקות
+test/heading_ranges_ffi_test.dart	6607	בדיקות
+test/hook/ios_deployment_target_test.dart	2769	בדיקות
+test/hook/native_build_test.dart	15883	בדיקות
+test/hook/published_release_test.dart	6287	בדיקות
+test/native_library.dart	11892	בדיקות
+test/pdf_book_bytes_ffi_test.dart	8710	בדיקות
+test/pr45_highlight_regression_test.dart	3643	בדיקות
+test/search_responsiveness_ffi_test.dart	6029	בדיקות
+test/semantic_ffi_test.dart	52718	בדיקות
+test/semantic_order_ffi_test.dart	5751	בדיקות
+test_driver/integration_test.dart	109	משאבים ונכסים
+tool/ci/adb_non_streaming.sh	1234	מימוש
+tool/ci/android_integration.sh	4778	מימוש
+tool/ci/check_windows_symbols.ps1	3382	משאבים ונכסים
+tool/close_writer_benchmark_test.dart	5246	משאבים ונכסים
+tool/install_hooks.dart	918	משאבים ונכסים
+tool/measure_indexing_responsiveness.py	19580	מימוש
+tool/perf_scenarios.py	13694	מימוש
+tool/precompiled_binaries/analysis_options.yaml	79	בנייה וכלים
+tool/precompiled_binaries/bin/.pubignore	156	משאבים ונכסים
+tool/precompiled_binaries/bin/precompiled_binaries.dart	7078	משאבים ונכסים
+tool/precompiled_binaries/published_release.dart	3365	משאבים ונכסים
+tool/precompiled_binaries/pubspec.lock	4450	משאבים ונכסים
+tool/precompiled_binaries/pubspec.yaml	369	בנייה וכלים
+tool/windows_corpus/README.md	10417	תיעוד
+tool/windows_corpus/diagnose_owned_tree.py	13660	מימוש
+tool/windows_corpus/owned_job.py	18792	מימוש
+tool/windows_corpus/resources.py	4817	מימוש
+tool/windows_corpus/results.py	9071	מימוש
+tool/windows_corpus/run.py	35166	מימוש
+tool/windows_corpus/source-pins.json	46819	משאבים ונכסים
+tool/windows_corpus/test_image_query_exit.py	4705	מימוש
+tool/windows_corpus/test_resources.py	4806	מימוש
+tool/windows_corpus/test_results.py	4671	מימוש
