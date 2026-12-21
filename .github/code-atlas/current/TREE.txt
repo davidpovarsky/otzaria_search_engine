@@ -1,0 +1,72 @@
+# otzaria_search_engine · refactor · 22ff212431 · 383 tracked paths (synced 2026-12-21)
+
+.clineignore
+.gitattributes
+.githooks/  (1)
+.github/  (7)
+  .github/workflows/  (7)
+.gitignore
+.metadata
+AGENTS.md
+API_DOCUMENTATION.md
+CHANGELOG.md
+CLAUDE.md
+CODE_ATLAS.md
+EVIDENCE_ARCHIVE.md
+LICENSE
+MAGIC_DICTIONARY_INTEGRATION.md
+README.md
+analysis_options.yaml
+example/  (122)
+  example/android/  (19)
+    example/android/app/  (14)
+    example/android/gradle/  (1)
+  example/integration_test/  (1)
+  example/ios/  (40)
+    example/ios/Flutter/  (3)
+    example/ios/Runner.xcodeproj/  (5)
+    example/ios/Runner.xcworkspace/  (3)
+    example/ios/Runner/  (26)
+    example/ios/RunnerTests/  (1)
+  example/lib/  (1)
+  example/linux/  (9)
+    example/linux/flutter/  (4)
+  example/macos/  (29)
+    example/macos/Flutter/  (3)
+    example/macos/Runner.xcodeproj/  (3)
+    example/macos/Runner.xcworkspace/  (2)
+    example/macos/Runner/  (18)
+    example/macos/RunnerTests/  (1)
+  example/windows/  (18)
+    example/windows/flutter/  (4)
+    example/windows/runner/  (12)
+flutter_rust_bridge.yaml
+hook/  (1)
+lib/  (16)
+  lib/src/  (15)
+    lib/src/hook/  (7)
+    lib/src/rust/  (8)
+pubspec.yaml
+rust/  (197)
+  rust/core/  (61)
+    rust/core/src/  (1)
+    rust/core/tests/  (33)
+    rust/core/validation/  (24)
+  rust/examples/  (2)
+  rust/resources/  (1)
+  rust/src/  (80)
+    rust/src/api/  (9)
+    rust/src/bin/  (6)
+    rust/src/magic/  (4)
+  rust/tests/  (21)
+    rust/tests/data/  (1)
+  rust/vendor/  (28)
+    rust/vendor/tantivy-fst/  (28)
+test/  (13)
+  test/ci/  (2)
+  test/hook/  (2)
+test_driver/  (1)
+tool/  (9)
+  tool/ci/  (2)
+  tool/precompiled_binaries/  (4)
+    tool/precompiled_binaries/bin/  (1)
