@@ -1,0 +1,81 @@
+# otzaria_search_engine · sqc/engine-maktabah-20261213-4af3 · 31d7b34401 · 462 tracked paths (synced 2026-12-21)
+
+.clineignore
+.gitattributes
+.githooks/  (1)
+.github/  (11)
+  .github/workflows/  (11)
+.gitignore
+.metadata
+AGENTS.md
+API_DOCUMENTATION.md
+CHANGELOG.md
+CLAUDE.md
+CODE_ATLAS.md
+EVIDENCE_ARCHIVE.md
+LICENSE
+MAGIC_DICTIONARY_INTEGRATION.md
+README.md
+analysis_options.yaml
+doc/  (13)
+  doc/benchmarks/  (13)
+    doc/benchmarks/windows-corpus-2996/  (13)
+example/  (122)
+  example/android/  (19)
+    example/android/app/  (14)
+    example/android/gradle/  (1)
+  example/integration_test/  (1)
+  example/ios/  (40)
+    example/ios/Flutter/  (3)
+    example/ios/Runner.xcodeproj/  (5)
+    example/ios/Runner.xcworkspace/  (3)
+    example/ios/Runner/  (26)
+    example/ios/RunnerTests/  (1)
+  example/lib/  (1)
+  example/linux/  (9)
+    example/linux/flutter/  (4)
+  example/macos/  (29)
+    example/macos/Flutter/  (3)
+    example/macos/Runner.xcodeproj/  (3)
+    example/macos/Runner.xcworkspace/  (2)
+    example/macos/Runner/  (18)
+    example/macos/RunnerTests/  (1)
+  example/windows/  (18)
+    example/windows/flutter/  (4)
+    example/windows/runner/  (12)
+flutter_rust_bridge.yaml
+hook/  (1)
+lib/  (19)
+  lib/src/  (18)
+    lib/src/hook/  (7)
+    lib/src/rust/  (11)
+pubspec.yaml
+rust/  (236)
+  rust/core/  (61)
+    rust/core/src/  (1)
+    rust/core/tests/  (33)
+    rust/core/validation/  (24)
+  rust/examples/  (3)
+  rust/resources/  (1)
+  rust/src/  (108)
+    rust/src/api/  (18)
+    rust/src/bin/  (6)
+    rust/src/exact_occurrences/  (1)
+    rust/src/index_directory/  (1)
+    rust/src/magic/  (4)
+    rust/src/semantic_resolver/  (1)
+  rust/tests/  (30)
+    rust/tests/data/  (1)
+    rust/tests/perf/  (2)
+    rust/tests/support/  (1)
+  rust/vendor/  (28)
+    rust/vendor/tantivy-fst/  (28)
+test/  (19)
+  test/ci/  (4)
+  test/hook/  (3)
+test_driver/  (1)
+tool/  (23)
+  tool/ci/  (3)
+  tool/precompiled_binaries/  (6)
+    tool/precompiled_binaries/bin/  (2)
+  tool/windows_corpus/  (10)
