@@ -1,4 +1,6 @@
-//! Per-pair gap enforcement for phrase queries.
+//! Positional verification for ordered phrases and unordered windows.
+//! Unordered candidates come from intersecting per-slot term unions. Every
+//! occurrence must fit a distinct position in a single window.
 //!
 //! tantivy's phrase slop is a single *cumulative, unordered* budget: the
 //! positional deviation of every word pair draws from one shared allowance,
@@ -22,19 +24,28 @@
 //! boolean composition with the facet filter — sees the verified doc set with
 //! no special-casing.
 
+use crate::unordered::Window;
 use tantivy::postings::{Postings, SegmentPostings};
+use tantivy::query::{BooleanQuery, TermQuery};
 use tantivy::query::{
     EmptyScorer, EnableScoring, Explanation, Query, RegexPhraseQuery, Scorer, Weight,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TantivyError, TERMINATED};
+use tantivy::{Searcher, Term};
+
+#[derive(Clone, Debug)]
+enum Candidates {
+    Ordered(RegexPhraseQuery),
+    // Phrase slop is not a recall superset of arbitrary permutations.
+    Unordered { max_expansions: u32 },
+}
 
 /// A phrase query whose matches are verified position-by-position against
 /// per-pair intermediate-word allowances. See the module docs.
 #[derive(Clone, Debug)]
 pub(crate) struct GapVerifiedPhraseQuery {
-    /// The recall-superset phrase query (slop = sum of `gaps`).
-    inner: RegexPhraseQuery,
+    candidates: Candidates,
     /// The field whose positional postings verify candidates — must be the
     /// same field `inner` runs against.
     field: Field,
@@ -54,7 +65,21 @@ impl GapVerifiedPhraseQuery {
     ) -> Self {
         debug_assert_eq!(gaps.len() + 1, word_patterns.len());
         Self {
-            inner,
+            candidates: Candidates::Ordered(inner),
+            field,
+            word_patterns,
+            gaps,
+        }
+    }
+
+    pub(crate) fn unordered(
+        field: Field,
+        word_patterns: Vec<String>,
+        gaps: Vec<u32>,
+        max_expansions: u32,
+    ) -> Self {
+        Self {
+            candidates: Candidates::Unordered { max_expansions },
             field,
             word_patterns,
             gaps,
@@ -64,9 +89,16 @@ impl GapVerifiedPhraseQuery {
 
 impl Query for GapVerifiedPhraseQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let inner = self.inner.weight(enable_scoring)?;
-        // The same patterns already compiled inside `inner`'s weight, so a
-        // pattern that fails here would have failed the whole query first.
+        let candidates = match &self.candidates {
+            Candidates::Ordered(inner) => CandidateWeight::Ordered(inner.weight(enable_scoring)?),
+            Candidates::Unordered { max_expansions } => CandidateWeight::Unordered {
+                max_expansions: *max_expansions as usize,
+                scoring: match enable_scoring {
+                    EnableScoring::Enabled { searcher, .. } => Some(searcher.clone()),
+                    EnableScoring::Disabled { .. } => None,
+                },
+            },
+        };
         let regexes = self
             .word_patterns
             .iter()
@@ -79,7 +111,7 @@ impl Query for GapVerifiedPhraseQuery {
             })
             .collect::<tantivy::Result<Vec<_>>>()?;
         Ok(Box::new(GapVerifiedWeight {
-            inner,
+            candidates,
             field: self.field,
             regexes,
             gaps: self.gaps.clone(),
@@ -87,8 +119,16 @@ impl Query for GapVerifiedPhraseQuery {
     }
 }
 
+enum CandidateWeight {
+    Ordered(Box<dyn Weight>),
+    Unordered {
+        max_expansions: usize,
+        scoring: Option<Searcher>,
+    },
+}
+
 struct GapVerifiedWeight {
-    inner: Box<dyn Weight>,
+    candidates: CandidateWeight,
     field: Field,
     regexes: Vec<tantivy_fst::Regex>,
     gaps: Vec<u32>,
@@ -96,19 +136,39 @@ struct GapVerifiedWeight {
 
 impl Weight for GapVerifiedWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let inner = self.inner.scorer(reader, boost)?;
+        let ordered = match &self.candidates {
+            CandidateWeight::Ordered(inner) => Some(inner.scorer(reader, boost)?),
+            CandidateWeight::Unordered { .. } => None,
+        };
         let inverted = reader.inverted_index(self.field)?;
-        // Materialize positional postings for every index term each word
-        // matches in this segment. Unbounded on purpose: `inner` (the
-        // `RegexPhraseQuery` weight) has already enforced `max_expansions`
-        // over the same automatons and errored on overflow, so this scan is
-        // never larger than one the query already paid for — and a *capped*
-        // scan here would silently drop true matches.
+        let mut required = Vec::<Box<dyn Query>>::new();
+        let mut expanded = 0;
         let mut word_postings = Vec::with_capacity(self.regexes.len());
         for regex in &self.regexes {
             let mut postings = Vec::new();
+            let mut variants = Vec::<Box<dyn Query>>::new();
             let mut stream = inverted.terms().search(regex).into_stream()?;
             while stream.advance() {
+                if let CandidateWeight::Unordered { max_expansions, .. } = &self.candidates {
+                    // Same per-segment, cumulative ceiling as RegexPhraseQuery.
+                    expanded += 1;
+                    if expanded > *max_expansions {
+                        return Err(TantivyError::InvalidArgument(format!(
+                            "Phrase query exceeded max expansions {expanded}"
+                        )));
+                    }
+                    variants.push(Box::new(TermQuery::new(
+                        Term::from_field_text(
+                            self.field,
+                            std::str::from_utf8(stream.key()).map_err(|_| {
+                                TantivyError::InvalidArgument(
+                                    "Invalid UTF-8 in text dictionary".into(),
+                                )
+                            })?,
+                        ),
+                        IndexRecordOption::WithFreqs,
+                    )));
+                }
                 postings.push(inverted.read_postings_from_terminfo(
                     stream.value(),
                     IndexRecordOption::WithFreqsAndPositions,
@@ -119,22 +179,50 @@ impl Weight for GapVerifiedWeight {
                 // a phrase here (and `inner` cannot match either).
                 return Ok(Box::new(EmptyScorer));
             }
+            if !variants.is_empty() {
+                required.push(Box::new(BooleanQuery::union(variants)));
+            }
             word_postings.push(postings);
         }
+        let (inner, window) = if let Some(inner) = ordered {
+            (inner, None)
+        } else {
+            // Intersect the per-slot unions. Delegate relevance to Tantivy's
+            // BM25 term scorers, then verify positions before any collector.
+            let enable = match &self.candidates {
+                CandidateWeight::Unordered {
+                    scoring: Some(s), ..
+                } => EnableScoring::enabled_from_searcher(s),
+                _ => EnableScoring::disabled_from_schema(reader.schema()),
+            };
+            let inner = BooleanQuery::intersection(required)
+                .weight(enable)?
+                .scorer(reader, boost)?;
+            (inner, Some(Box::<Window>::default()))
+        };
         Ok(Box::new(GapVerifiedScorer::new(
             inner,
+            window,
             word_postings,
             self.gaps.clone(),
         )))
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        self.inner.explain(reader, doc)
+        if let CandidateWeight::Ordered(inner) = &self.candidates {
+            return inner.explain(reader, doc);
+        }
+        let mut scorer = self.scorer(reader, 1.0)?;
+        if scorer.seek(doc) != doc {
+            return Err(TantivyError::InvalidArgument("No unordered match".into()));
+        }
+        Ok(Explanation::new("Unordered window", scorer.score()))
     }
 }
 
 struct GapVerifiedScorer {
     inner: Box<dyn Scorer>,
+    window: Option<Box<Window>>,
     /// Positional postings per word position (≥1 term per word).
     word_postings: Vec<Vec<SegmentPostings>>,
     gaps: Vec<u32>,
@@ -148,11 +236,13 @@ struct GapVerifiedScorer {
 impl GapVerifiedScorer {
     fn new(
         inner: Box<dyn Scorer>,
+        window: Option<Box<Window>>,
         word_postings: Vec<Vec<SegmentPostings>>,
         gaps: Vec<u32>,
     ) -> Self {
         let mut scorer = Self {
             inner,
+            window,
             word_postings,
             gaps,
             pos_buf: Vec::new(),
@@ -178,6 +268,9 @@ impl GapVerifiedScorer {
     /// a greedy earliest-position chain) no false negatives when a later
     /// start is the only one whose window reaches the next word.
     fn verify(&mut self, doc: DocId) -> bool {
+        if let Some(window) = &mut self.window {
+            window.edges.clear();
+        }
         for w in 0..self.word_postings.len() {
             // Gather this word's positions in `doc`, merged across all the
             // index terms the word's pattern matched. The inner scorer emits
@@ -195,6 +288,12 @@ impl GapVerifiedScorer {
             }
             if self.cur_positions.is_empty() {
                 return false;
+            }
+            if let Some(window) = &mut self.window {
+                window
+                    .edges
+                    .extend(self.cur_positions.iter().map(|&p| (p, w)));
+                continue;
             }
             self.cur_positions.sort_unstable();
 
@@ -222,7 +321,10 @@ impl GapVerifiedScorer {
             }
             std::mem::swap(&mut self.feasible, &mut self.next_feasible);
         }
-        true
+        self.window.as_mut().is_none_or(|window| {
+            window.edges.sort_unstable();
+            window.find(&self.gaps, 0)
+        })
     }
 }
 

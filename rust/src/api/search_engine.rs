@@ -29,6 +29,7 @@ use tantivy::{schema::*, Index};
 use tantivy::{DocId, SegmentOrdinal, SegmentReader};
 use tantivy_fst::Automaton;
 
+use crate::advanced::AdvancedQuery;
 use crate::display_highlight;
 use crate::gap_phrase::GapVerifiedPhraseQuery;
 use crate::hebrew_query;
@@ -630,6 +631,8 @@ pub enum WordMatchMode {
 /// (מופרד מ-[`WordMatchMode`] כי enum נושא-נתונים בגשר היה גורר תלות freezed.)
 enum WordMatch {
     All,
+    Unordered,
+    OrderedExclusion,
     AtLeast(u32),
     Most,
 }
@@ -647,7 +650,7 @@ impl WordMatch {
     /// מספר המילים המינימלי הנדרש עבור שאילתה בת `word_count` מילים.
     fn min_words(&self, word_count: usize) -> usize {
         let min = match self {
-            WordMatch::All => word_count,
+            WordMatch::All | WordMatch::Unordered | WordMatch::OrderedExclusion => word_count,
             WordMatch::AtLeast(count) => *count as usize,
             WordMatch::Most => word_count / 2 + 1,
         };
@@ -677,6 +680,7 @@ pub enum ResultsOrder {
 /// model `display_highlight` and the engine's phrase verification use, so the
 /// results snippet, the search, and the book agree.
 struct PhraseHighlight {
+    unordered: Option<Vec<tantivy_fst::Regex>>,
     /// One index-term set per query word, in query (= phrase) order.
     per_word_terms: Vec<HashSet<String>>,
     /// Per adjacent pair; length `per_word_terms.len() - 1`.
@@ -706,6 +710,17 @@ impl HighlightPlan {
             phrase: None,
         }
     }
+}
+
+struct NativePlan {
+    query: Box<dyn Query>,
+    patterns: Vec<String>,
+    gaps: Vec<u32>,
+    truncated: bool,
+    alternatives: Vec<Vec<String>>,
+    voc_mode: VocalizedFlags,
+    scope: SearchScope,
+    mode: WordMatch,
 }
 
 /// What [`SearchEngine::build_advanced_query`] returns: the executable query,
@@ -4319,6 +4334,7 @@ impl SearchEngine {
             &negative_search_options,
             &voc,
             &negative_scope,
+            false,
         )?;
         self.run_search(
             q,
@@ -4340,6 +4356,116 @@ impl SearchEngine {
             &HighlightConfig::default(),
             grouping.as_ref(),
         )
+    }
+
+    fn prepare_native_advanced(&self, request: AdvancedQuery) -> Result<NativePlan> {
+        let voc = VocalizedFlags::new(request.match_nikud, request.match_taamim);
+        let voc_mode = voc.or(hebrew_query::options_vocalized_flags(
+            &request.search_options,
+        ));
+        let unordered = request.uses_any_order();
+        let scope = request.scope;
+        let mut mode = WordMatch::from_api(request.word_match_mode, request.word_match_count);
+        if unordered {
+            mode = WordMatch::Unordered;
+        }
+        let (q, patterns, gaps, truncated, alternatives) = self.build_advanced_query(
+            &request.query,
+            request.distance,
+            &request.custom_spacing,
+            &request.alternative_words,
+            &request.search_options,
+            request.facets,
+            &voc,
+            &scope,
+            &mode,
+        )?;
+        let (query, truncated) = self.apply_advanced_negative_query(
+            q,
+            truncated,
+            &request.negative_query,
+            request.negative_distance,
+            &request.negative_custom_spacing,
+            &request.negative_alternative_words,
+            &request.negative_search_options,
+            &voc,
+            &request.negative_scope,
+            unordered,
+        )?;
+        Ok(NativePlan {
+            query,
+            patterns,
+            gaps,
+            truncated,
+            alternatives,
+            voc_mode,
+            scope,
+            mode,
+        })
+    }
+
+    #[frb(ignore)]
+    pub fn advanced_page(
+        &self,
+        request: AdvancedQuery,
+        limit: u32,
+        offset: u32,
+        order: ResultsOrder,
+        grouping: Option<ResultGrouping>,
+    ) -> Result<SearchPageResult> {
+        let plan = self.prepare_native_advanced(request)?;
+        self.run_search_and_count(
+            plan.query,
+            |s| {
+                self.advanced_highlight_plan_for_scope(
+                    s,
+                    &plan.patterns,
+                    &plan.gaps,
+                    &plan.voc_mode,
+                    &plan.scope,
+                    &plan.mode,
+                    &plan.alternatives,
+                )
+            },
+            self.search_text_field(&plan.voc_mode)?,
+            limit,
+            offset,
+            &order,
+            &HighlightConfig::default(),
+            plan.truncated,
+            grouping.as_ref(),
+        )
+    }
+
+    #[frb(ignore)]
+    pub fn advanced_count(&self, request: AdvancedQuery) -> Result<CountResult> {
+        let plan = self.prepare_native_advanced(request)?;
+        Ok(CountResult {
+            count: self.run_count(plan.query)?,
+            truncated: plan.truncated,
+        })
+    }
+
+    #[frb(ignore)]
+    pub fn advanced_book_counts(&self, request: AdvancedQuery) -> Result<BookCountResult> {
+        let plan = self.prepare_native_advanced(request)?;
+        Ok(BookCountResult {
+            counts: self.run_count_by_book(plan.query)?,
+            truncated: plan.truncated,
+        })
+    }
+
+    #[frb(ignore)]
+    pub fn advanced_facet_counts(
+        &self,
+        request: AdvancedQuery,
+        prefix: String,
+    ) -> Result<FacetCountsResult> {
+        let plan = self.prepare_native_advanced(request)?;
+        Ok(FacetCountsResult {
+            counts: self.run_facet_counts(plan.query, prefix)?,
+            truncated: plan.truncated,
+        })
     }
 
     pub fn search_and_count_advanced(
@@ -4366,51 +4492,31 @@ impl SearchEngine {
         word_match_mode: Option<WordMatchMode>,
         word_match_count: Option<u32>,
     ) -> Result<SearchPageResult> {
-        let voc = VocalizedFlags::new(match_nikud, match_taamim);
-        let match_mode = WordMatch::from_api(word_match_mode, word_match_count);
-        let voc_mode = voc.or(hebrew_query::options_vocalized_flags(&search_options));
-        let (q, regex_terms, gaps, truncated, acronym_alts) = self.build_advanced_query(
-            &query,
-            distance,
-            &custom_spacing,
-            &alternative_words,
-            &search_options,
-            facets,
-            &voc,
-            &scope,
-            &match_mode,
-        )?;
-        let (q, truncated) = self.apply_advanced_negative_query(
-            q,
-            truncated,
-            &negative_query,
-            negative_distance,
-            &negative_custom_spacing,
-            &negative_alternative_words,
-            &negative_search_options,
-            &voc,
-            &negative_scope,
-        )?;
-        self.run_search_and_count(
-            q,
-            |s| {
-                self.advanced_highlight_plan_for_scope(
-                    s,
-                    &regex_terms,
-                    &gaps,
-                    &voc_mode,
-                    &scope,
-                    &match_mode,
-                    &acronym_alts,
-                )
+        self.advanced_page(
+            AdvancedQuery {
+                query,
+                negative_query,
+                facets,
+                distance,
+                negative_distance,
+                custom_spacing,
+                negative_custom_spacing,
+                alternative_words,
+                negative_alternative_words,
+                search_options,
+                negative_search_options,
+                match_nikud,
+                match_taamim,
+                scope,
+                negative_scope,
+                word_match_mode,
+                word_match_count,
+                any_order: false,
             },
-            self.search_text_field(&voc_mode)?,
             limit,
             offset,
-            &order,
-            &HighlightConfig::default(),
-            truncated,
-            grouping.as_ref(),
+            order,
+            grouping,
         )
     }
 
@@ -4469,6 +4575,7 @@ impl SearchEngine {
                 &negative_search_options,
                 &voc,
                 &negative_scope,
+                false,
             )?;
             self.run_search_stream(
                 q,
@@ -4552,6 +4659,7 @@ impl SearchEngine {
                 &negative_search_options,
                 &voc,
                 &negative_scope,
+                false,
             )?;
             self.run_search_stream_with_counts(
                 q,
@@ -4648,32 +4756,25 @@ impl SearchEngine {
         word_match_mode: Option<WordMatchMode>,
         word_match_count: Option<u32>,
     ) -> Result<CountResult> {
-        let voc = VocalizedFlags::new(match_nikud, match_taamim);
-        let (q, _, _, truncated, _) = self.build_advanced_query(
-            &query,
-            distance,
-            &custom_spacing,
-            &alternative_words,
-            &search_options,
+        self.advanced_count(AdvancedQuery {
+            query,
+            negative_query,
             facets,
-            &voc,
-            &scope,
-            &WordMatch::from_api(word_match_mode, word_match_count),
-        )?;
-        let (q, truncated) = self.apply_advanced_negative_query(
-            q,
-            truncated,
-            &negative_query,
+            distance,
             negative_distance,
-            &negative_custom_spacing,
-            &negative_alternative_words,
-            &negative_search_options,
-            &voc,
-            &negative_scope,
-        )?;
-        Ok(CountResult {
-            count: self.run_count(q)?,
-            truncated,
+            custom_spacing,
+            negative_custom_spacing,
+            alternative_words,
+            negative_alternative_words,
+            search_options,
+            negative_search_options,
+            match_nikud,
+            match_taamim,
+            scope,
+            negative_scope,
+            word_match_mode,
+            word_match_count,
+            any_order: false,
         })
     }
 
@@ -4745,32 +4846,25 @@ impl SearchEngine {
         word_match_mode: Option<WordMatchMode>,
         word_match_count: Option<u32>,
     ) -> Result<BookCountResult> {
-        let voc = VocalizedFlags::new(match_nikud, match_taamim);
-        let (q, _, _, truncated, _) = self.build_advanced_query(
-            &query,
-            distance,
-            &custom_spacing,
-            &alternative_words,
-            &search_options,
+        self.advanced_book_counts(AdvancedQuery {
+            query,
+            negative_query,
             facets,
-            &voc,
-            &scope,
-            &WordMatch::from_api(word_match_mode, word_match_count),
-        )?;
-        let (q, truncated) = self.apply_advanced_negative_query(
-            q,
-            truncated,
-            &negative_query,
+            distance,
             negative_distance,
-            &negative_custom_spacing,
-            &negative_alternative_words,
-            &negative_search_options,
-            &voc,
-            &negative_scope,
-        )?;
-        Ok(BookCountResult {
-            counts: self.run_count_by_book(q)?,
-            truncated,
+            custom_spacing,
+            negative_custom_spacing,
+            alternative_words,
+            negative_alternative_words,
+            search_options,
+            negative_search_options,
+            match_nikud,
+            match_taamim,
+            scope,
+            negative_scope,
+            word_match_mode,
+            word_match_count,
+            any_order: false,
         })
     }
 
@@ -4846,33 +4940,29 @@ impl SearchEngine {
         word_match_mode: Option<WordMatchMode>,
         word_match_count: Option<u32>,
     ) -> Result<FacetCountsResult> {
-        let voc = VocalizedFlags::new(match_nikud, match_taamim);
-        let (q, _, _, truncated, _) = self.build_advanced_query(
-            &query,
-            distance,
-            &custom_spacing,
-            &alternative_words,
-            &search_options,
-            facets,
-            &voc,
-            &scope,
-            &WordMatch::from_api(word_match_mode, word_match_count),
-        )?;
-        let (q, truncated) = self.apply_advanced_negative_query(
-            q,
-            truncated,
-            &negative_query,
-            negative_distance,
-            &negative_custom_spacing,
-            &negative_alternative_words,
-            &negative_search_options,
-            &voc,
-            &negative_scope,
-        )?;
-        Ok(FacetCountsResult {
-            counts: self.run_facet_counts(q, facet_prefix)?,
-            truncated,
-        })
+        self.advanced_facet_counts(
+            AdvancedQuery {
+                query,
+                negative_query,
+                facets,
+                distance,
+                negative_distance,
+                custom_spacing,
+                negative_custom_spacing,
+                alternative_words,
+                negative_alternative_words,
+                search_options,
+                negative_search_options,
+                match_nikud,
+                match_taamim,
+                scope,
+                negative_scope,
+                word_match_mode,
+                word_match_count,
+                any_order: false,
+            },
+            facet_prefix,
+        )
     }
 
     // -- Fuzzy -------------------------------------------------------------------
@@ -5335,6 +5425,7 @@ impl SearchEngine {
         negative_search_options: &HashMap<String, HashMap<String, bool>>,
         voc: &VocalizedFlags,
         negative_scope: &SearchScope,
+        any_order: bool,
     ) -> Result<(Box<dyn Query>, bool)> {
         if hebrew_query::split_query_words(negative_query).is_empty() {
             return Ok((positive_query, positive_truncated));
@@ -5351,7 +5442,16 @@ impl SearchEngine {
             Vec::new(),
             voc,
             negative_scope,
-            &WordMatch::All,
+            if any_order
+                && negative_custom_spacing.is_empty()
+                && matches!(negative_scope, SearchScope::WordDistance)
+            {
+                &WordMatch::Unordered
+            } else if any_order {
+                &WordMatch::OrderedExclusion
+            } else {
+                &WordMatch::All
+            },
         )?;
 
         // שלילה בטווח "תחת אותה כותרת" פוסלת *סעיפים שלמים*: השאילתה שנבנתה
@@ -5444,7 +5544,22 @@ impl SearchEngine {
                     facets_query.as_deref(),
                     match_mode,
                 )?,
-                (SearchScope::WordDistance, WordMatch::All) => {
+                (SearchScope::WordDistance, WordMatch::Unordered) => {
+                    let joined = regex_terms
+                        .iter()
+                        .map(hebrew_query::WordPattern::joined)
+                        .collect();
+                    (
+                        Box::new(GapVerifiedPhraseQuery::unordered(
+                            text_field,
+                            joined,
+                            gaps.to_vec(),
+                            max_expansions,
+                        )),
+                        false,
+                    )
+                }
+                (SearchScope::WordDistance, WordMatch::All | WordMatch::OrderedExclusion) => {
                     debug_assert_eq!(gaps.len() + 1, regex_terms.len());
                     // The phrase path needs one pattern string per word position:
                     // `RegexPhraseQuery` compiles each as a single DFA (branch
@@ -5459,7 +5574,9 @@ impl SearchEngine {
                     let mut phrase_query = RegexPhraseQuery::new(text_field, joined.clone());
                     phrase_query.set_slop(slop_budget);
                     phrase_query.set_max_expansions(max_expansions);
-                    if slop_budget == 0 {
+                    // MustNot may seek before the first matching doc. Keep the
+                    // verifier's monotone seek guard even for zero custom gaps.
+                    if slop_budget == 0 && !matches!(match_mode, WordMatch::OrderedExclusion) {
                         // Slop 0 is already strict in-order adjacency — nothing
                         // for the position verifier to trim.
                         (Box::new(phrase_query), false)
@@ -7550,11 +7667,16 @@ impl SearchEngine {
     ) -> Result<HighlightPlan> {
         // בהתאמה חלקית אין דרישת סדר/מרחק — מסנן הביטוי של מסלול המרחק
         // היה מוחק הדגשות לגיטימיות של מילים בודדות או בסדר הפוך.
-        let partial = !matches!(match_mode, WordMatch::All);
+        let partial = !matches!(match_mode, WordMatch::All | WordMatch::Unordered);
         match scope {
-            SearchScope::WordDistance if !partial => {
-                self.advanced_highlight_plan(searcher, regex_terms, gaps, voc, acronym_alts)
-            }
+            SearchScope::WordDistance if !partial => self.advanced_highlight_plan(
+                searcher,
+                regex_terms,
+                gaps,
+                voc,
+                acronym_alts,
+                matches!(match_mode, WordMatch::Unordered),
+            ),
             _ => {
                 if regex_terms.len() < 2 && acronym_alts.is_empty() {
                     return Ok(HighlightPlan::none());
@@ -7580,6 +7702,7 @@ impl SearchEngine {
         gaps: &[u32],
         voc: &VocalizedFlags,
         acronym_alts: &[Vec<String>],
+        any_order: bool,
     ) -> Result<HighlightPlan> {
         if regex_terms.len() < 2 && acronym_alts.is_empty() {
             return Ok(HighlightPlan::none());
@@ -7599,7 +7722,18 @@ impl SearchEngine {
             all_word_sets.extend(self.phrase_per_word_terms(searcher, alt, field)?);
         }
         let query = self.terms_query_from_word_sets(&all_word_sets, field)?;
+        let unordered = if any_order {
+            Some(
+                regex_terms
+                    .iter()
+                    .map(|pattern| tantivy_fst::Regex::new(pattern))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        };
         let phrase = (per_word_terms.len() >= 2).then(|| PhraseHighlight {
+            unordered,
             per_word_terms,
             gaps: gaps.to_vec(),
             analyzer,
@@ -7639,6 +7773,7 @@ impl SearchEngine {
             return Ok(HighlightPlan {
                 query,
                 phrase: Some(PhraseHighlight {
+                    unordered: None,
                     per_word_terms,
                     gaps,
                     analyzer: "hebrew_vocalized",
@@ -7655,6 +7790,7 @@ impl SearchEngine {
         Ok(HighlightPlan {
             query: None,
             phrase: Some(PhraseHighlight {
+                unordered: None,
                 per_word_terms,
                 gaps,
                 analyzer: "hebrew",
@@ -7682,6 +7818,7 @@ impl SearchEngine {
                 self.lexical_phrase_per_word_terms(searcher, term_texts, max_distance)?;
             let gaps = vec![LEXICAL_FUZZY_PHRASE_SLOP; per_word_terms.len().saturating_sub(1)];
             Some(PhraseHighlight {
+                unordered: None,
                 per_word_terms,
                 gaps,
                 analyzer: "hebrew",
@@ -8156,6 +8293,17 @@ impl SearchEngine {
             // fragment holds no complete phrase occurrence (never paints less
             // context than before).
             let snippet_html = match phrase {
+                Some(PhraseHighlight {
+                    unordered: Some(patterns),
+                    analyzer,
+                    gaps,
+                    ..
+                }) => searcher
+                    .index()
+                    .tokenizers()
+                    .get(analyzer)
+                    .and_then(|a| crate::unordered::snippet(&text, a, patterns, gaps, hl))
+                    .unwrap_or_else(|| snippet.to_html()),
                 Some(pf) => {
                     Self::phrase_filtered_snippet_html(searcher, snippet.fragment(), pf, hl)
                         .unwrap_or_else(|| snippet.to_html())

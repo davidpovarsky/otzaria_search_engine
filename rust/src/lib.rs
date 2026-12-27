@@ -1,3 +1,5 @@
+pub mod advanced;
+mod unordered;
 pub mod api;
 // Rust-only bounded occurrence primitive; no generated Dart/C binding.
 pub mod exact_occurrences;
