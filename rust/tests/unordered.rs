@@ -273,10 +273,12 @@ fn negative_truncation_propagates_to_every_collector() {
         }
     }
     add(&mut engine, 1, &words);
-    add(&mut engine, 2, "גדול אור");
+    // No א here: whichever terms the capped expansion keeps, and however the
+    // writer splits documents into segments, this line is never excluded.
+    add(&mut engine, 2, "גדול בית");
     engine.commit().unwrap();
     let query = || {
-        let mut q = request("אור גדול");
+        let mut q = request("בית גדול");
         q.negative_query = "א".into();
         q.negative_search_options
             .insert("א_0".into(), HashMap::from([("חלק ממילה".into(), true)]));
